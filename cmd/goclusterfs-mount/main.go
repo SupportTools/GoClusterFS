@@ -972,10 +972,7 @@ func joinFencing(dev *storage.Device, devicePath string, sb *superblock.Superblo
 	return pr
 }
 
-// preempt revokes victim's key with all of this node's I/O held: LIO tags every command with the holder's key, so
-// PREEMPT AND ABORT also drops this node's in-flight I/O without a status. A device that refuses the preempt because
-// this node's session lost its key gets the key back through the device's rekey, which holds writes and so runs
-// outside the quiesce, and then the preempt once more.
+// preempt quiesces because LIO's PREEMPT AND ABORT drops this node's in-flight I/O; the rekey holds writes, so it runs outside.
 func preempt(dev *storage.Device, pr interface{ Preempt(uint64) error }, victim uint64) error {
 	gen := dev.RekeyGen()
 	err := dev.Quiesce(func() error { return pr.Preempt(victim) })
@@ -985,11 +982,7 @@ func preempt(dev *storage.Device, pr interface{ Preempt(uint64) error }, victim 
 	return dev.Quiesce(func() error { return pr.Preempt(victim) })
 }
 
-// keepSessionRegistered checks on every failure scan, until stop closes, that each path of the device holds this
-// node's key. After an iSCSI logout and login the new session holds none: LIO goes on taking the node's writes but
-// refuses its preempts, so the node could not take a dead peer over. A lost key gets the device's rekey, the one a
-// write refused with EBADE runs, which registers the key again only when no peer can have taken this node over and
-// otherwise stops the node.
+// keepSessionRegistered finds a session an iSCSI relogin left without the key, which LIO lets write but not preempt.
 func keepSessionRegistered(pr *fence.PR, dev *storage.Device, stop <-chan struct{}) {
 	tick := time.NewTicker(node.FailureCheckInterval)
 	defer tick.Stop()
@@ -1011,8 +1004,7 @@ func keepSessionRegistered(pr *fence.PR, dev *storage.Device, stop <-chan struct
 	}
 }
 
-// checkSession runs the device's rekey when a path of the device holds no registration of this node's key, and reports
-// whether that rekey failed, which stops the node. err says why the paths could not be checked.
+// checkSession reports whether the rekey failed, which stops the node; err is why the paths could not be probed.
 func checkSession(pr *fence.PR, dev *storage.Device) (stopped bool, err error) {
 	gen := dev.RekeyGen()
 	lost, err := pr.SessionLost()

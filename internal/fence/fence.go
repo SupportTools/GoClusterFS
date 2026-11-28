@@ -19,9 +19,7 @@ var (
 	ErrPartition = fmt.Errorf("%w on a partition, only on the whole disk", ErrUnsupported)
 	// ErrFenced means another node removed this node's key: the storage refuses its writes.
 	ErrFenced = errors.New("this node's reservation key is gone: another node revoked its access to the device")
-	// ErrSessionUnregistered means the device refused a reservation command from a session that holds no registration
-	// of this node's key, while it still lists the key: an iSCSI logout and login left the key under the old session.
-	// LIO goes on taking the node's writes then, but not its preempts.
+	// ErrSessionUnregistered: an iSCSI relogin left the key under the old session; LIO takes such a node's writes but not its preempts.
 	ErrSessionUnregistered = errors.New("this node's session holds no registration of its key, which the device keeps under an earlier session")
 	// ErrNotPreempted wraps a failed preempt after which the device still lists the victim's key: the preempt did not
 	// take effect, and the victim may still write.
@@ -202,8 +200,7 @@ func (p *PR) Preempt(victim uint64) error {
 	return nil
 }
 
-// refused is the error of a preempt from a session that holds no registration of this node's key: ErrFenced once the
-// device no longer lists the key, ErrSessionUnregistered while it does. listedAfter wraps it.
+// refused tells a session that lost the key, while the device still lists it, from a node whose key a peer removed.
 func (p *PR) refused(victim uint64) error {
 	if keys, err := p.dev.readKeys(); err == nil && slices.Contains(keys, p.key) {
 		return p.listedAfter(victim, ErrSessionUnregistered)
@@ -211,8 +208,7 @@ func (p *PR) refused(victim uint64) error {
 	return p.listedAfter(victim, ErrFenced)
 }
 
-// SessionLost reports whether a path of the device holds no registration of this node's key, as after an iSCSI logout
-// and login. It asks each path on its own: a device-mapper map would drop the key from every path if one refused.
+// SessionLost probes each path on its own, since a dm map drops the key from every path when one path refuses.
 func (p *PR) SessionLost() (bool, error) {
 	paths, closePaths, err := p.Paths()
 	if err != nil {

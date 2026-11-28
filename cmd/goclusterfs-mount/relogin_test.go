@@ -22,7 +22,7 @@ func openReloginDevice(t *testing.T) *storage.Device {
 	return dev
 }
 
-// openReloginDeviceUnclosed leaves the close to the test, which skips it after a deadlock that would hang the close.
+// openReloginDeviceUnclosed leaves the close to the test, since a deadlocked device would hang it.
 func openReloginDeviceUnclosed(t *testing.T) *storage.Device {
 	t.Helper()
 	dir := os.Getenv("GOCLUSTERFS_TEST_DIR")
@@ -41,9 +41,7 @@ func openReloginDeviceUnclosed(t *testing.T) *storage.Device {
 	return dev
 }
 
-// reloginWorld is a survivor and a victim registered on target, and the survivor's device, which the target refuses
-// writes from as it refuses them from the survivor's session. The survivor's rekey is #271's Rekeyer, with a recent
-// heartbeat and a slot no peer marked.
+// reloginWorld's device takes writes only while the target takes them from the survivor's session.
 type reloginWorld struct {
 	target           *fence.Target
 	survivor, victim *fence.PR
@@ -91,8 +89,6 @@ func (w *reloginWorld) write() error {
 	return err
 }
 
-// On LIO a node that survived an iSCSI logout and login keeps writing, and the session check registers its key on
-// the new session, so the node can revoke a dead peer.
 func TestSessionCheckLetsAReloginSurvivorRevokeADeadPeer(t *testing.T) {
 	w := newReloginWorld(t, fence.NewLIOTarget(), "s/1", "v/1")
 	w.target.Relogin("s/1")
@@ -114,8 +110,6 @@ func TestSessionCheckLetsAReloginSurvivorRevokeADeadPeer(t *testing.T) {
 	}
 }
 
-// A relogin that comes after the last session check is found by the preempt itself, which registers the key and
-// preempts once more.
 func TestPreemptRegistersAReloginSurvivorAndRevokes(t *testing.T) {
 	w := newReloginWorld(t, fence.NewLIOTarget(), "s/1", "v/1")
 	w.target.Relogin("s/1")
@@ -128,8 +122,7 @@ func TestPreemptRegistersAReloginSurvivorAndRevokes(t *testing.T) {
 	}
 }
 
-// A target that checks writes per session refuses the relogged session's writes, so a write and the session check
-// can find the same loss. They restore it once: a second rekey inside RekeyWindow would stop the node.
+// A second rekey inside RekeyWindow would stop the node for one relogin.
 func TestOneReloginIsOneLoss(t *testing.T) {
 	t.Run("write first", func(t *testing.T) {
 		w := newReloginWorld(t, fence.NewTarget(), "s", "v")
@@ -185,8 +178,6 @@ func (r *refusingOnce) Preempt(uint64) error {
 	return nil
 }
 
-// The rekey holds writes, and a write in flight waits for the quiesce around the preempt, so preempt rekeys only after
-// the quiesce ends.
 func TestPreemptRekeysOutsideTheQuiesce(t *testing.T) {
 	dev := openReloginDeviceUnclosed(t)
 	dev.SetRekey(func() error { return dev.HoldWrites(func() error { return nil }) })

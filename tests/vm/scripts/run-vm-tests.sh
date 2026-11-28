@@ -4745,10 +4745,7 @@ test_fencing_session_relogin() {
     return $result
 }
 
-# VM 1 mounts on a dm-multipath map while VM 2 holds the reservation, and its session logs out and in under write load.
-# LIO keeps VM 1's key under the old session and takes its writes, but refuses the new session's preempts. VM 1 must
-# register its key on the new session within a failure scan, so that when VM 2 is paused with QEMU stop, VM 1 revokes
-# it and takes it over. VM 2 resumes fenced and stops, its queued write does not land, and fsck finds the volume clean.
+# LIO refuses preempts from a relogged session, so VM 1 must register its key there before it can revoke a paused VM 2.
 test_fencing_takeover_after_relogin() {
     if [[ "$VM_STORAGE" != iscsi || $NODE_COUNT -lt 2 ]]; then
         log_warn "Skipping: needs VM_STORAGE=iscsi and 2 VMs"

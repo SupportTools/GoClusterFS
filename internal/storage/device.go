@@ -492,14 +492,10 @@ func (d *Device) SetRekey(rekey func() error) {
 	d.rekey.Store(&rekey)
 }
 
-// RekeyGen is the rekey generation, which goes up each time rekey restores this node's access. Read it before the
-// check that finds the key lost, and pass it to Rekey.
+// RekeyGen goes up on each restored key; read it before the check that finds the key lost, and pass it to Rekey.
 func (d *Device) RekeyGen() uint64 { return d.rekeyGen.Load() }
 
-// Rekey runs rekey for a loss of this node's key that a check other than a write found, as after an iSCSI logout and
-// login on a target that goes on taking the node's writes. It is the rekey a write refused with EBADE runs: a loss
-// that a write or another check restored after generation gen is not restored twice, and a failed rekey calls the
-// fenced handler and is not tried again. It returns cause unless access is restored.
+// Rekey is the rekey a refused write runs, for a loss another check found; one loss is restored once.
 func (d *Device) Rekey(gen uint64, cause error) error {
 	if d.restored(gen, cause) {
 		return nil
