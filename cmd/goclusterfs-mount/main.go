@@ -968,18 +968,8 @@ func joinFencing(dev *storage.Device, devicePath string, sb *superblock.Superblo
 		log.Printf("Fencing: persistent reservation key %#x", pr.Key())
 		return nil
 	}, pr.RegisterFresh)
-	reg.SetPreempter(func(owner [16]byte) error { return preempt(dev, pr, fence.NodeKey(owner)) })
+	reg.SetPreempter(func(owner [16]byte) error { return fence.Revoke(dev, pr, fence.NodeKey(owner)) })
 	return pr
-}
-
-// preempt quiesces because LIO's PREEMPT AND ABORT drops this node's in-flight I/O; the rekey holds writes, so it runs outside.
-func preempt(dev *storage.Device, pr interface{ Preempt(uint64) error }, victim uint64) error {
-	gen := dev.RekeyGen()
-	err := dev.Quiesce(func() error { return pr.Preempt(victim) })
-	if !errors.Is(err, fence.ErrSessionUnregistered) || dev.Rekey(gen, err) != nil {
-		return err
-	}
-	return dev.Quiesce(func() error { return pr.Preempt(victim) })
 }
 
 // keepSessionRegistered finds a session an iSCSI relogin left without the key, which LIO lets write but not preempt.
@@ -993,7 +983,7 @@ func keepSessionRegistered(pr *fence.PR, dev *storage.Device, stop <-chan struct
 			return
 		case <-tick.C:
 		}
-		stopped, err := checkSession(pr, dev)
+		stopped, err := fence.CheckSession(pr, dev)
 		if err != nil && !failing {
 			log.Printf("[WARN] Fencing: checking that every path of the device holds this node's key failed: %v", err)
 		}
@@ -1002,16 +992,6 @@ func keepSessionRegistered(pr *fence.PR, dev *storage.Device, stop <-chan struct
 			return
 		}
 	}
-}
-
-// checkSession reports whether the rekey failed, which stops the node; err is why the paths could not be probed.
-func checkSession(pr *fence.PR, dev *storage.Device) (stopped bool, err error) {
-	gen := dev.RekeyGen()
-	lost, err := pr.SessionLost()
-	if err != nil || !lost {
-		return false, err
-	}
-	return dev.Rekey(gen, fence.ErrSessionUnregistered) != nil, nil
 }
 
 // requireTakeoverIntent sets RequiredTakeoverIntent on a volume formatted before it, once this node joined: the join

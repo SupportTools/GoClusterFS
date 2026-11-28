@@ -1,4 +1,4 @@
-package main
+package fence
 
 import (
 	"fmt"
@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/supporttools/GoClusterFS/internal/fence"
-	"github.com/supporttools/GoClusterFS/internal/node"
 	"github.com/supporttools/GoClusterFS/internal/storage"
 )
 
@@ -43,21 +41,21 @@ func openReloginDeviceUnclosed(t *testing.T) *storage.Device {
 
 // reloginWorld's device takes writes only while the target takes them from the survivor's session.
 type reloginWorld struct {
-	target           *fence.Target
-	survivor, victim *fence.PR
+	target           *Target
+	survivor, victim *PR
 	dev              *storage.Device
 	restores, fenced atomic.Int32
 }
 
-func newReloginWorld(t *testing.T, target *fence.Target, survivorSession, victimSession string) *reloginWorld {
+func newReloginWorld(t *testing.T, target *Target, survivorSession, victimSession string) *reloginWorld {
 	t.Helper()
 	w := &reloginWorld{
 		target:   target,
-		survivor: target.Node(survivorSession, fence.NodeKey([16]byte{1})),
-		victim:   target.Node(victimSession, fence.NodeKey([16]byte{2})),
+		survivor: target.Node(survivorSession, NodeKey([16]byte{1})),
+		victim:   target.Node(victimSession, NodeKey([16]byte{2})),
 		dev:      openReloginDevice(t),
 	}
-	for _, pr := range []*fence.PR{w.victim, w.survivor} {
+	for _, pr := range []*PR{w.victim, w.survivor} {
 		if err := pr.Register(); err != nil {
 			t.Fatal(err)
 		}
@@ -71,12 +69,12 @@ func newReloginWorld(t *testing.T, target *fence.Target, survivorSession, victim
 		}
 		return nil
 	})
-	k := &fence.Rekeyer{
+	k := &Rekeyer{
 		PR:           w.survivor,
 		HoldWrites:   w.dev.HoldWrites,
 		HeartbeatAge: func() time.Duration { return time.Second },
 		SlotLive:     func() error { return nil },
-		StallLimit:   node.StallLimit,
+		StallLimit:   15 * time.Second,
 		Restored:     func(time.Duration) { w.restores.Add(1) },
 	}
 	w.dev.SetRekey(k.Rekey)
@@ -90,18 +88,18 @@ func (w *reloginWorld) write() error {
 }
 
 func TestSessionCheckLetsAReloginSurvivorRevokeADeadPeer(t *testing.T) {
-	w := newReloginWorld(t, fence.NewLIOTarget(), "s/1", "v/1")
+	w := newReloginWorld(t, NewLIOTarget(), "s/1", "v/1")
 	w.target.Relogin("s/1")
 	if err := w.write(); err != nil {
 		t.Fatalf("write after the relogin: %v; LIO takes it", err)
 	}
-	if stopped, err := checkSession(w.survivor, w.dev); stopped || err != nil {
-		t.Fatalf("checkSession = stopped %v, %v", stopped, err)
+	if stopped, err := CheckSession(w.survivor, w.dev); stopped || err != nil {
+		t.Fatalf("CheckSession = stopped %v, %v", stopped, err)
 	}
 	if w.restores.Load() != 1 {
 		t.Fatalf("%d re-registers after the session check, want 1", w.restores.Load())
 	}
-	if err := preempt(w.dev, w.survivor, w.victim.Key()); err != nil {
+	if err := Revoke(w.dev, w.survivor, w.victim.Key()); err != nil {
 		t.Fatalf("the survivor's preempt: %v", err)
 	}
 	if w.target.MayWrite("v/1") || w.restores.Load() != 1 || w.fenced.Load() != 0 {
@@ -111,9 +109,9 @@ func TestSessionCheckLetsAReloginSurvivorRevokeADeadPeer(t *testing.T) {
 }
 
 func TestPreemptRegistersAReloginSurvivorAndRevokes(t *testing.T) {
-	w := newReloginWorld(t, fence.NewLIOTarget(), "s/1", "v/1")
+	w := newReloginWorld(t, NewLIOTarget(), "s/1", "v/1")
 	w.target.Relogin("s/1")
-	if err := preempt(w.dev, w.survivor, w.victim.Key()); err != nil {
+	if err := Revoke(w.dev, w.survivor, w.victim.Key()); err != nil {
 		t.Fatalf("the survivor's preempt: %v", err)
 	}
 	if w.target.MayWrite("v/1") || w.restores.Load() != 1 || w.fenced.Load() != 0 {
@@ -125,13 +123,13 @@ func TestPreemptRegistersAReloginSurvivorAndRevokes(t *testing.T) {
 // A second rekey inside RekeyWindow would stop the node for one relogin.
 func TestOneReloginIsOneLoss(t *testing.T) {
 	t.Run("write first", func(t *testing.T) {
-		w := newReloginWorld(t, fence.NewTarget(), "s", "v")
+		w := newReloginWorld(t, NewTarget(), "s", "v")
 		w.target.Relogin("s")
 		gen := w.dev.RekeyGen()
 		if err := w.write(); err != nil {
 			t.Fatalf("write after the relogin: %v", err)
 		}
-		if err := w.dev.Rekey(gen, fence.ErrSessionUnregistered); err != nil {
+		if err := w.dev.Rekey(gen, ErrSessionUnregistered); err != nil {
 			t.Errorf("the session check's rekey of the same loss: %v", err)
 		}
 		if w.restores.Load() != 1 || w.fenced.Load() != 0 {
@@ -139,7 +137,7 @@ func TestOneReloginIsOneLoss(t *testing.T) {
 		}
 	})
 	t.Run("together", func(t *testing.T) {
-		w := newReloginWorld(t, fence.NewTarget(), "s", "v")
+		w := newReloginWorld(t, NewTarget(), "s", "v")
 		w.target.Relogin("s")
 		var wg sync.WaitGroup
 		errs := make(chan error, 9)
@@ -147,8 +145,8 @@ func TestOneReloginIsOneLoss(t *testing.T) {
 			wg.Go(func() { errs <- w.write() })
 		}
 		wg.Go(func() {
-			if stopped, err := checkSession(w.survivor, w.dev); stopped || err != nil {
-				errs <- fmt.Errorf("checkSession = stopped %v, %v", stopped, err)
+			if stopped, err := CheckSession(w.survivor, w.dev); stopped || err != nil {
+				errs <- fmt.Errorf("CheckSession = stopped %v, %v", stopped, err)
 			}
 		})
 		wg.Wait()
@@ -173,7 +171,7 @@ func (r *refusingOnce) Preempt(uint64) error {
 	r.calls++
 	if r.calls == 1 {
 		r.during()
-		return fmt.Errorf("%w: refused", fence.ErrSessionUnregistered)
+		return fmt.Errorf("%w: refused", ErrSessionUnregistered)
 	}
 	return nil
 }
@@ -190,7 +188,7 @@ func TestPreemptRekeysOutsideTheQuiesce(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}}
 	done := make(chan error, 1)
-	go func() { done <- preempt(dev, pr, 2) }()
+	go func() { done <- Revoke(dev, pr, 2) }()
 	select {
 	case err := <-done:
 		if err != nil {
