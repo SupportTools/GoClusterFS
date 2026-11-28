@@ -54,7 +54,12 @@ func fsckFencing(dev *storage.Device, devicePath string, writing bool) (preempt 
 		pr = fence.Block(f, key)
 	}
 	return func(owner [16]byte) error {
-		return dev.Quiesce(func() error { return pr.Preempt(fence.NodeKey(owner)) })
+		err := dev.Quiesce(func() error { return pr.Preempt(fence.NodeKey(owner)) })
+		if errors.Is(err, fence.ErrSessionUnregistered) {
+			return fmt.Errorf("%w: this host's iSCSI session logged out and in after key %#x was registered. Run goclusterfs-fsck again: "+
+				"it registers a new key, and a node mounted on this host registers its key on the new session within %v", err, pr.Key(), node.FailureCheckInterval)
+		}
+		return err
 	}, release, nil
 }
 
