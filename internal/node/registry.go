@@ -679,8 +679,7 @@ func (w *slotWatch) noteIntent(slot *Slot, d time.Duration) {
 	w.until = later(w.until, w.capped(now.Add(d)))
 }
 
-// capped limits t to recoveryLease after the first intent the watch saw: peers whose revoke keeps failing put the slot
-// back and mark it again, and must not hold the watch for ever.
+// capped counts from the first intent, so peers that keep putting the slot back and marking it cannot hold the watch.
 func (w *slotWatch) capped(t time.Time) time.Time {
 	if limit := w.firstIntent.Add(recoveryLease); limit.Before(t) {
 		return limit

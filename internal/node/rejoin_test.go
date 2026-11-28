@@ -332,9 +332,7 @@ func TestJoinStopsWaitingForAPeerThatNeverRevokes(t *testing.T) {
 	}
 }
 
-// Peers whose revoke keeps failing put the earlier mount's slot back and mark it again every half second, as two stale
-// peers did in bug hunt 577aefa. vm2's watch ends at most the recovery lease after the first intent it saw; a claim
-// that then loses to a new intent waits once more, so vm2 joins within two leases and a watch.
+// A claim that loses to a new intent waits once more, so vm2 joins within two leases and a watch.
 func TestJoinStopsWaitingForPeersThatKeepMarkingTheSlot(t *testing.T) {
 	shortenSilentSlotWatch(t)
 	t.Cleanup(SetRecoveryLease(3 * time.Second))
