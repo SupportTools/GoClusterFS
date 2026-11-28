@@ -606,7 +606,8 @@ func (r *Registry) claimWatched(slots []watchedSlot) (int, error) {
 // A peer's intent in a slot is not yet a change: the peer revokes the slot's node next, and on LIO that revoke stops a
 // mount of the same host that registered its key in between. A slot under an intent is watched until the peer marks
 // it Dead, and counts as silent only once the peer's heartbeat stayed unchanged for d, or recoveryLease after the
-// intent. A slot the peer puts back as it first was, after a revoke that did not take effect, is watched on.
+// first intent the watch saw. A slot the peer puts back as it first was, after a revoke that did not take effect, is
+// watched on.
 func (r *Registry) awaitSilentSlots(slots []int, d time.Duration) []watchedSlot {
 	watching := map[int]*slotWatch{}
 	for _, i := range slots {
@@ -655,12 +656,13 @@ func (r *Registry) awaitSilentSlots(slots []int, d time.Duration) []watchedSlot 
 // slotWatch is a slot awaitSilentSlots watches: the bytes it read first and the bytes a claim must find, until when
 // it waits, and the peer whose intent the slot holds, with when this node read that intent and saw the peer beat.
 type slotWatch struct {
-	first, raw []byte
-	until      time.Time
-	intent     time.Time
-	owner      [16]byte
-	ownerSeq   uint64
-	ownerBeat  time.Time
+	first, raw  []byte
+	until       time.Time
+	intent      time.Time
+	firstIntent time.Time
+	owner       [16]byte
+	ownerSeq    uint64
+	ownerBeat   time.Time
 }
 
 func (w *slotWatch) noteIntent(slot *Slot, d time.Duration) {
@@ -670,8 +672,20 @@ func (w *slotWatch) noteIntent(slot *Slot, d time.Duration) {
 		return
 	}
 	now := time.Now()
+	if w.firstIntent.IsZero() {
+		w.firstIntent = now
+	}
 	w.intent, w.owner, w.ownerSeq, w.ownerBeat = now, owner, 0, now
-	w.until = later(w.until, now.Add(d))
+	w.until = later(w.until, w.capped(now.Add(d)))
+}
+
+// capped limits t to recoveryLease after the first intent the watch saw: peers whose revoke keeps failing put the slot
+// back and mark it again, and must not hold the watch for ever.
+func (w *slotWatch) capped(t time.Time) time.Time {
+	if limit := w.firstIntent.Add(recoveryLease); limit.Before(t) {
+		return limit
+	}
+	return t
 }
 
 // follow takes a new read of the slot and reports whether the slot may still turn out silent.
@@ -698,11 +712,7 @@ func (w *slotWatch) followOwner(all []*Slot, d time.Duration) {
 			break
 		}
 	}
-	until := w.ownerBeat.Add(d)
-	if limit := w.intent.Add(recoveryLease); limit.Before(until) {
-		until = limit
-	}
-	w.until = later(w.until, until)
+	w.until = later(w.until, w.capped(w.ownerBeat.Add(d)))
 }
 
 func underIntent(slot *Slot) bool {
