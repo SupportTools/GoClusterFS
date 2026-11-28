@@ -678,8 +678,18 @@ func (d *driver) relogin(kind string, n *node, start time.Time) {
 	n.up.Store(false)
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	survive, stop := reloginMay(n.reloginSurvived, start)
+	last := "none since it mounted"
+	if !n.reloginSurvived.IsZero() {
+		last = start.Sub(n.reloginSurvived).Round(time.Second).String() + " before"
+	}
 	switch outcome {
 	case "survived":
+		if kind == "relogin" && !survive {
+			d.fail("fault %s: the mount ran through it, though a second relogin within %v of one it ran through must stop it, "+
+				"so it never noticed its session lost its registration (the last: %s)", command, fence.RekeyWindow-rekeySlack, last)
+			return
+		}
 		d.reloginSurvived.Add(1)
 		n.reloginSurvived = start
 		d.pendingMu.Lock()
@@ -696,11 +706,7 @@ func (d *driver) relogin(kind string, n *node, start time.Time) {
 		}
 	case "stopped":
 		if kind == "relogin" {
-			if !rekeyStop(n.reloginSurvived, start) {
-				last := "none since it mounted"
-				if !n.reloginSurvived.IsZero() {
-					last = start.Sub(n.reloginSurvived).Round(time.Second).String() + " before"
-				}
+			if !stop {
 				d.fail("fault %s: the mount stopped, though only a second relogin within %v of one it ran through may stop it (the last: %s)",
 					command, fence.RekeyWindow+rekeySlack, last)
 				return
@@ -736,10 +742,15 @@ func (d *driver) relogin(kind string, n *node, start time.Time) {
 // rekeySlack covers the seconds between a relogin fault's start and the node's own loss and re-register of its key.
 const rekeySlack = 30 * time.Second
 
-// rekeyStop reports whether a relogin starting at start may stop a mount whose last survived relogin started at
-// survived: a node stops on a second loss of its key within fence.RekeyWindow.
-func rekeyStop(survived, start time.Time) bool {
-	return !survived.IsZero() && start.Sub(survived) <= fence.RekeyWindow+rekeySlack
+// reloginMay reports whether a plain relogin starting at start may leave the mount running, and whether it may stop
+// it, when the mount last survived a relogin that started at survived. Every relogin costs the node its key, and a
+// second loss within fence.RekeyWindow stops it; within rekeySlack of the window's end either outcome passes.
+func reloginMay(survived, start time.Time) (survive, stop bool) {
+	if survived.IsZero() {
+		return true, false
+	}
+	gap := start.Sub(survived)
+	return gap >= fence.RekeyWindow-rekeySlack, gap <= fence.RekeyWindow+rekeySlack
 }
 
 // quiescedFsck stops all operations, unmounts every node, runs fsck, and mounts again.
