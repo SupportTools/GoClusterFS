@@ -39,16 +39,25 @@ type RecoveryContext struct {
 	// FoldQuota, when set, folds what the dirty journal in region, of registry slot slot and its node owner, owes the
 	// quota table, before replay begins.
 	FoldQuota func(ctx context.Context, slot int, owner [16]byte, region *Region) error
+	// Halt stops the node, holding the bitmap lock, when freeing reserved blocks can neither finish nor be undone.
+	Halt func(error)
 }
 
 // ReleaseReserved returns a crashed node's unused reserved blocks. They have no
 // count, and freeing skips any already free.
-func (rctx *RecoveryContext) ReleaseReserved(ctx context.Context) func([]uint64) error {
-	return func(blocks []uint64) error {
+func (rctx *RecoveryContext) ReleaseReserved(ctx context.Context) ReleaseFunc {
+	return func(blocks []uint64, complete func() error) error {
 		log.Printf("[Recovery] Freeing %d reserved blocks the node never used", len(blocks))
-		rctx.ExtentMgr.ReleaseBlocks(ctx, blocks)
-		return nil
+		return rctx.BitmapMgr.FreeBeforeEnd(ctx, blocks, complete, rctx.halt)
 	}
+}
+
+func (rctx *RecoveryContext) halt(err error) {
+	if rctx.Halt != nil {
+		rctx.Halt(err)
+		return
+	}
+	log.Fatalf("[Recovery] stopping with the bitmap lock held: %v", err)
 }
 
 // RecoveryResult contains statistics about the recovery operation.

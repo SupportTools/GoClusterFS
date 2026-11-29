@@ -943,13 +943,13 @@ func (j *Journal) Region() *Region {
 // - nil, nil if the journal was never initialized or is clean
 // - result, nil if recovery succeeded
 // - nil, error if the journal header is damaged or recovery failed
-func ScanAndRecover(dev *storage.Device, regionOffset, regionSize uint64, handler RecoveryHandler, release func([]uint64) error) (*ScanRecoveryResult, error) {
+func ScanAndRecover(dev *storage.Device, regionOffset, regionSize uint64, handler RecoveryHandler, release ReleaseFunc) (*ScanRecoveryResult, error) {
 	return ScanFoldAndRecover(dev, regionOffset, regionSize, nil, handler, release)
 }
 
 // ScanFoldAndRecover is ScanAndRecover that first passes a dirty journal to fold, which folds what it owes the quota
 // table.
-func ScanFoldAndRecover(dev *storage.Device, regionOffset, regionSize uint64, fold func(*Region) error, handler RecoveryHandler, release func([]uint64) error) (*ScanRecoveryResult, error) {
+func ScanFoldAndRecover(dev *storage.Device, regionOffset, regionSize uint64, fold func(*Region) error, handler RecoveryHandler, release ReleaseFunc) (*ScanRecoveryResult, error) {
 	region, err := OpenRegionForRecovery(dev, regionOffset, regionSize)
 	if errors.Is(err, ErrJournalUninitialized) {
 		return nil, nil

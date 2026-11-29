@@ -21,6 +21,7 @@ import (
 func withReserve(t *testing.T, fsys *FS, size int, idle time.Duration) *reserve.Manager {
 	t.Helper()
 	res := reserve.New(reserve.Config{Size: size, Idle: idle}, fsys.bitmapMgr, fsys.journal, fsys.extentMgr.ReleaseBlocks, func() int { return 1 })
+	res.SetHalt(func(error) {})
 	fsys.bitmapMgr.SetNoSpaceWait(res)
 	fsys.journal.SetCheckpointHook(func() { res.Refresh(context.Background()) })
 	fsys.SetReserve(res)

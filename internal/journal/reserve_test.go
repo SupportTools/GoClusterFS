@@ -115,8 +115,8 @@ func TestReservedUnusedKeepsUsedThenFreedBlock(t *testing.T) {
 	}
 }
 
-// Recovery passes the unused reserved blocks to release once, after the
-// transactions, and resets the journal so no later replay frees them again.
+// Recovery passes the unused reserved blocks to release once, before the transactions, completes their reserve
+// records before release returns, and resets the journal.
 func TestRecoverReleasingFreesUnusedReservedOnce(t *testing.T) {
 	r := newReserveJournal(t)
 	r.reserve(false, 40, 41, 42)
@@ -128,15 +128,27 @@ func TestRecoverReleasingFreesUnusedReservedOnce(t *testing.T) {
 	var released [][]uint64
 	var replayed int
 	stats, err := RecoverReleasing(region, func(*RecoveredTxn) error { replayed++; return nil }, nil,
-		func(blocks []uint64) error { released = append(released, blocks); return nil })
+		func(blocks []uint64, complete func() error) error {
+			if replayed != 0 {
+				t.Errorf("released after %d transactions, want before any", replayed)
+			}
+			released = append(released, blocks)
+			if err := complete(); err != nil {
+				return err
+			}
+			if got := r.unused(); len(got) != 0 {
+				t.Errorf("after the completions, a replay would still free %v", got)
+			}
+			return nil
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := [][]uint64{{40, 42}}; len(released) != 1 || !slices.Equal(released[0], want[0]) {
 		t.Errorf("released %v, want %v", released, want)
 	}
-	if replayed != 2 || stats.ReservedFreed != 2 {
-		t.Errorf("replayed %d transactions and freed %d reserved blocks, want 2 and 2", replayed, stats.ReservedFreed)
+	if replayed != 1 || stats.ReservedFreed != 2 {
+		t.Errorf("replayed %d transactions and freed %d reserved blocks, want the write and 2", replayed, stats.ReservedFreed)
 	}
 	if region.NeedsRecovery() {
 		t.Error("journal still needs recovery after the replay")

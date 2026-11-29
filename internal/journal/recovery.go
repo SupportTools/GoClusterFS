@@ -77,19 +77,40 @@ func RecoverChecked(region *Region, handler RecoveryHandler, check func() error)
 	return RecoverReleasing(region, handler, check, nil)
 }
 
-// RecoverReleasing is RecoverChecked that also passes release, after the last
-// transaction and before the reset, the blocks pending reserve records hold
-// that no later record used. They are found before replay moves the head, so
-// a replay that fails part way leaks them for fsck rather than freeing them twice.
-func RecoverReleasing(region *Region, handler RecoveryHandler, check func() error, release func([]uint64) error) (*RecoveryStats, error) {
+// ReleaseFunc frees blocks a dead node reserved and never used, and calls complete before any other node can
+// allocate them; complete makes the completion of their reserve records durable.
+type ReleaseFunc func(blocks []uint64, complete func() error) error
+
+// RecoverReleasing is RecoverChecked that first passes release the blocks pending reserve records hold that no
+// record used, and completes those records, before replay moves the head past them. A replay that stops later then
+// neither leaks the blocks nor frees them again. A journal too full to record the completions frees them after
+// replay instead, as before: a replay that stops part way then leaks them for fsck.
+func RecoverReleasing(region *Region, handler RecoveryHandler, check func() error, release ReleaseFunc) (*RecoveryStats, error) {
 	if !region.NeedsRecovery() {
 		return &RecoveryStats{}, nil
 	}
-	var reserved []uint64
+	stats := &RecoveryStats{}
+	var late []uint64
 	if release != nil {
-		var err error
-		if reserved, _, err = ReservedUnused(region); err != nil {
+		reserved, seqs, err := ReservedUnused(region)
+		if err != nil {
 			return nil, fmt.Errorf("failed to find unused reserved blocks: %w", err)
+		}
+		if len(reserved) > 0 && check != nil {
+			if err := check(); err != nil {
+				return stats, fmt.Errorf("recovery stopped before freeing reserved blocks: %w", err)
+			}
+		}
+		if len(reserved) > 0 {
+			err := release(reserved, func() error { return CompleteReserves(region, seqs) })
+			switch {
+			case err == nil:
+				stats.ReservedFreed = len(reserved)
+			case errors.Is(err, ErrJournalFull):
+				late = reserved
+			default:
+				return stats, fmt.Errorf("failed to free %d unused reserved blocks: %w", len(reserved), err)
+			}
 		}
 	}
 
@@ -97,8 +118,6 @@ func RecoverReleasing(region *Region, handler RecoveryHandler, check func() erro
 	if err := region.MarkRecovering(); err != nil {
 		return nil, fmt.Errorf("failed to mark journal as recovering: %w", err)
 	}
-
-	stats := &RecoveryStats{}
 
 	// Scan and recover
 	advance := func(seq uint64, next uint32) error {
@@ -116,11 +135,11 @@ func RecoverReleasing(region *Region, handler RecoveryHandler, check func() erro
 			return stats, fmt.Errorf("recovery stopped before reset: %w", err)
 		}
 	}
-	if len(reserved) > 0 {
-		if err := release(reserved); err != nil {
-			return stats, fmt.Errorf("failed to free %d unused reserved blocks: %w", len(reserved), err)
+	if len(late) > 0 {
+		if err := release(late, func() error { return nil }); err != nil {
+			return stats, fmt.Errorf("failed to free %d unused reserved blocks: %w", len(late), err)
 		}
-		stats.ReservedFreed = len(reserved)
+		stats.ReservedFreed = len(late)
 	}
 
 	// Success - reset the journal

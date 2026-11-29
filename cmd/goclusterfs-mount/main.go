@@ -444,6 +444,7 @@ func main() {
 			BitmapMgr: bm,
 			DirMgr:    dirMgr,
 			ExtentMgr: extentMgr,
+			Halt:      haltHoldingBitmap,
 			// Nothing is open on this node yet, so only peers can hold a file this replay orphans.
 			OrphanHolders: func(uint32) (uint64, error) {
 				live, err := nodeReg.LiveSlots()
@@ -588,6 +589,7 @@ func main() {
 			return len(active)
 		})
 		res.SetBroadcast(cacheMgr.BroadcastReturnReserves)
+		res.SetHalt(haltHoldingBitmap)
 		cacheMgr.OnReturnReserves(res.AskReturn)
 		bm.SetNoSpaceWait(res)
 		j.SetCheckpointHook(func() { res.Refresh(context.Background()) })
@@ -603,6 +605,7 @@ func main() {
 		BitmapMgr: bm,
 		DirMgr:    dirMgr,
 		ExtentMgr: extentMgr,
+		Halt:      haltHoldingBitmap,
 		OrphanHolders: func(num uint32) (uint64, error) {
 			live, err := nodeReg.LiveSlots()
 			if !gfs.HasOpen(num) {
@@ -1078,6 +1081,12 @@ func (c laterCharges) add(project uint32, blocks, inodes int64) {
 	}
 }
 
+// haltHoldingBitmap exits without releasing any lock, so the node that replays this node's journal adopts the bitmap
+// lock and frees the blocks it names once.
+func haltHoldingBitmap(err error) {
+	failf("Stopping with the block bitmap lock held: %v. Another node's replay of this node's journal frees the blocks", err)
+}
+
 // failf logs why the mount cannot go on and exits with cli.ExitFailure.
 func failf(format string, args ...any) {
 	log.Printf(format, args...)
@@ -1159,7 +1168,7 @@ func resetJournalHeader(dev *storage.Device, offset uint64) error {
 // previous owner. A replay that gave up waiting for another node's lock is
 // retried with backoff. Any other failure, such as a record that does not
 // decode or an I/O error, cannot get better by waiting, so it stops the mount.
-func recoverOwnJournal(dev *storage.Device, offset, size uint64, fold func(*journal.Region) error, handler journal.RecoveryHandler, release func([]uint64) error, slot int) (*journal.ScanRecoveryResult, error) {
+func recoverOwnJournal(dev *storage.Device, offset, size uint64, fold func(*journal.Region) error, handler journal.RecoveryHandler, release journal.ReleaseFunc, slot int) (*journal.ScanRecoveryResult, error) {
 	delay := ownReplayRetry
 	for {
 		result, err := journal.ScanFoldAndRecover(dev, offset, size, fold, handler, release)
