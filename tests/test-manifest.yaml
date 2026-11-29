@@ -6837,6 +6837,13 @@ scenarios:
     environments:
       go: internal/node/rejoin_test.go::TestJoinStopsWaitingForAPeerThatNeverRevokes
 
+  - id: fencing-rejoin-peers-keep-marking
+    name: A rejoining node stops waiting for peers that keep marking the earlier slot
+    description: Beating peers whose revoke keeps failing put the earlier mount's slot back and mark it again every half second; the new mount's watch ends at most the recovery lease after the first intent it saw, and the mount joins
+    priority: go_only
+    environments:
+      go: internal/node/rejoin_test.go::TestJoinStopsWaitingForPeersThatKeepMarkingTheSlot
+
   - id: fencing-rejoin-peer-put-back
     name: A rejoining node keeps watching a slot a peer put back
     description: A peer marks its intent in the earlier mount's slot and puts the slot back as it was; the new mount watches on and takes the slot over itself

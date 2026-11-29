@@ -332,6 +332,66 @@ func TestJoinStopsWaitingForAPeerThatNeverRevokes(t *testing.T) {
 	}
 }
 
+// A claim that loses to a new intent waits once more, so vm2 joins within two leases and a watch.
+func TestJoinStopsWaitingForPeersThatKeepMarkingTheSlot(t *testing.T) {
+	shortenSilentSlotWatch(t)
+	t.Cleanup(SetRecoveryLease(3 * time.Second))
+	w := newRejoinWorld(t)
+	w.writeEarlier(t)
+	peer, _ := w.peer(t)
+	if err := peer.StartHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(peer.Stop)
+	reg, _, _, _ := w.rebooted(t)
+	stop := make(chan struct{})
+	marking := make(chan error, 1)
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				marking <- nil
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+			slot := *w.earlier
+			if i%2 == 0 {
+				slot.RecoveryOwner, slot.RecoveryStart = peer.LocalUUID(), time.Now().Unix()
+			}
+			if err := writeSlotAt(w.dev, earlierSlot, &slot); err != nil {
+				marking <- err
+				return
+			}
+		}
+	}()
+	type result struct {
+		slot int
+		err  error
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		slot, err := reg.Register(context.Background(), "vm2")
+		done <- result{slot, err}
+	}()
+	select {
+	case got := <-done:
+		close(stop)
+		if got.err != nil || got.slot < 0 {
+			t.Fatalf("vm2's Register: slot %d, %v", got.slot, got.err)
+		}
+		if took := time.Since(start); took > 2*3*time.Second+silentSlotWatch+time.Second {
+			t.Errorf("vm2 joined after %v, past two recovery leases and a watch", took.Round(time.Millisecond))
+		}
+	case <-time.After(15 * time.Second):
+		close(stop)
+		t.Fatal("vm2 still waits 15s after the first intent: each new intent restarted its watch")
+	}
+	if err := <-marking; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A peer marks its intent in the earlier mount's slot and puts the slot back as it was, as after a revoke that did not
 // take effect. The earlier key stays registered for a later revoke, so vm2 watches the slot on and takes it over itself.
 func TestJoinTakesOverAnEarlierMountAPeerPutBack(t *testing.T) {
