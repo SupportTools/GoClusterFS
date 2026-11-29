@@ -374,6 +374,7 @@ func main() {
 	if pr, ok := fencer.(*fence.PR); ok {
 		dev.SetRekey(restoreKey(pr, dev, nodeReg, slotIdx))
 		go keepReserved(pr, stopReservationCheck)
+		go keepSessionRegistered(pr, dev, stopReservationCheck)
 		go warnStaleKeys(pr, nodeReg, *devicePath, stopReservationCheck)
 	}
 	if err := nodeReg.StartHeartbeat(); err != nil {
@@ -967,11 +968,30 @@ func joinFencing(dev *storage.Device, devicePath string, sb *superblock.Superblo
 		log.Printf("Fencing: persistent reservation key %#x", pr.Key())
 		return nil
 	}, pr.RegisterFresh)
-	// LIO tags every command with the holder's key, so PREEMPT AND ABORT also drops this node's in-flight I/O without a status.
-	reg.SetPreempter(func(owner [16]byte) error {
-		return dev.Quiesce(func() error { return pr.Preempt(fence.NodeKey(owner)) })
-	})
+	reg.SetPreempter(func(owner [16]byte) error { return fence.Revoke(dev, pr, fence.NodeKey(owner)) })
 	return pr
+}
+
+// keepSessionRegistered finds a session an iSCSI relogin left without the key, which LIO lets write but not preempt.
+func keepSessionRegistered(pr *fence.PR, dev *storage.Device, stop <-chan struct{}) {
+	tick := time.NewTicker(node.FailureCheckInterval)
+	defer tick.Stop()
+	failing := false
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		stopped, err := fence.CheckSession(pr, dev)
+		if err != nil && !failing {
+			log.Printf("[WARN] Fencing: checking that every path of the device holds this node's key failed: %v", err)
+		}
+		failing = err != nil
+		if stopped {
+			return
+		}
+	}
 }
 
 // requireTakeoverIntent sets RequiredTakeoverIntent on a volume formatted before it, once this node joined: the join
@@ -1004,7 +1024,7 @@ func restoreKey(pr *fence.PR, dev *storage.Device, reg *node.Registry, slotIdx i
 		SlotLive:     func() error { return reg.SlotLive(slotIdx) },
 		StallLimit:   node.StallLimit,
 		Refused: func(err error) {
-			log.Printf("[WARN] Fencing: a write met a reservation conflict, and this node does not register its key again: %v", err)
+			log.Printf("[WARN] Fencing: a path lost this node's reservation key or a write met a reservation conflict, and this node does not register its key again: %v", err)
 			reg.Fenced(err)
 		},
 		Restored: func(age time.Duration) {

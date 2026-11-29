@@ -21,7 +21,7 @@
   - relogin: the node's iSCSI session logs out and in while operations run on it, and its map takes the new disk;
   - relogin-paused: the same, with goclusterfs-mount stopped for `-stop-for` around it, so peers fence it.
 
-  If the same mount process still serves the mount point 30s later, the relogin counts as `relogin_survived`, and every operation on the node must have succeeded. Otherwise it counts as `relogin_stopped`: the node is mounted again, operations it cut short are judged as for an in-flight fault, and it must show the model.
+  If the same mount process still serves the mount point 30s later, the relogin counts as `relogin_survived`, and every operation on the node must have succeeded. Otherwise it counts as `relogin_stopped`: the node is mounted again, operations it cut short are judged as for an in-flight fault, and it must show the model. Every relogin costs the node its key, and a node stops by design when it loses its key a second time within 10 minutes of re-registering it. So a plain relogin that starts within 9 minutes 30 seconds of one the same mount survived must stop the node, one more than 10 minutes 30 seconds later must not, and in between either passes. A stop that passes also counts as `relogin_rekey_stops`; any other outcome of a plain relogin fails the run.
 - **In-flight faults:** by default a fault waits for the operations running on its node. With `-inflight` it does not, so a fault can land in the middle of an operation.
   - An operation the fault cuts short may or may not have happened. Once the node is back, the soak reads what it shows and accepts the state from before the operation or after it.
   - A write may also be torn: each 4 KB sector shows the old data or the new.

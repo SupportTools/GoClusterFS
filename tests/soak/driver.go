@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/supporttools/GoClusterFS/internal/fence"
 )
 
 const mountPoint = "/mnt/goclusterfs"
@@ -55,6 +57,8 @@ type node struct {
 	// hit is set while an -inflight fault takes the node down; an operation that fails then was cut short.
 	hit   atomic.Bool
 	agent *agentConn
+	// reloginSurvived is when the last relogin this mount ran through started; faultMu guards it.
+	reloginSurvived time.Time
 }
 
 // record is one line of the operation log.
@@ -95,7 +99,7 @@ type driver struct {
 	failure  string
 
 	ops, unexpected, faults, fscks, barriers, slow, stalls, resolved atomic.Int64
-	reloginSurvived, reloginStopped                                  atomic.Int64
+	reloginSurvived, reloginStopped, reloginRekeyStops               atomic.Int64
 	slowDuringFault, slowStale                                       atomic.Int64
 	edquot, quotaDrift                                               atomic.Int64
 	// faultsAtFsck is the fault count when the last fsck ran: usage may drift only across a fault.
@@ -609,6 +613,7 @@ func (d *driver) injectFault(kind string, n *node) {
 		d.relogin(kind, n, start)
 		return
 	}
+	n.reloginSurvived = time.Time{}
 	log.Printf("fault: %s", command)
 	if d.cfg.inflight {
 		// Operations keep starting on the node until the fault takes it down, so it cuts some of them short.
@@ -673,9 +678,20 @@ func (d *driver) relogin(kind string, n *node, start time.Time) {
 	n.up.Store(false)
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	survive, stop := reloginMay(n.reloginSurvived, start)
+	last := "none since it mounted"
+	if !n.reloginSurvived.IsZero() {
+		last = start.Sub(n.reloginSurvived).Round(time.Second).String() + " before"
+	}
 	switch outcome {
 	case "survived":
+		if kind == "relogin" && !survive {
+			d.fail("fault %s: the mount ran through it, though a second relogin within %v of one it ran through must stop it, "+
+				"so it never noticed its session lost its registration (the last: %s)", command, fence.RekeyWindow-rekeySlack, last)
+			return
+		}
 		d.reloginSurvived.Add(1)
+		n.reloginSurvived = start
 		d.pendingMu.Lock()
 		cut := d.pending[n.id]
 		delete(d.pending, n.id)
@@ -689,6 +705,15 @@ func (d *driver) relogin(kind string, n *node, start time.Time) {
 			return
 		}
 	case "stopped":
+		if kind == "relogin" {
+			if !stop {
+				d.fail("fault %s: the mount stopped, though only a second relogin within %v of one it ran through may stop it (the last: %s)",
+					command, fence.RekeyWindow+rekeySlack, last)
+				return
+			}
+			d.reloginRekeyStops.Add(1)
+		}
+		n.reloginSurvived = time.Time{}
 		d.reloginStopped.Add(1)
 		n.agent.close()
 		if err := d.connect(n); err != nil {
@@ -714,6 +739,20 @@ func (d *driver) relogin(kind string, n *node, start time.Time) {
 	n.up.Store(true)
 }
 
+// rekeySlack covers the seconds between a relogin fault's start and the node's own loss and re-register of its key.
+const rekeySlack = 30 * time.Second
+
+// reloginMay reports whether a plain relogin starting at start may leave the mount running, and whether it may stop
+// it, when the mount last survived a relogin that started at survived. Every relogin costs the node its key, and a
+// second loss within fence.RekeyWindow stops it; within rekeySlack of the window's end either outcome passes.
+func reloginMay(survived, start time.Time) (survive, stop bool) {
+	if survived.IsZero() {
+		return true, false
+	}
+	gap := start.Sub(survived)
+	return gap >= fence.RekeyWindow-rekeySlack, gap <= fence.RekeyWindow+rekeySlack
+}
+
 // quiescedFsck stops all operations, unmounts every node, runs fsck, and mounts again.
 func (d *driver) quiescedFsck() {
 	d.pause.Lock()
@@ -724,6 +763,7 @@ func (d *driver) quiescedFsck() {
 	for _, n := range d.nodes {
 		n.up.Store(false)
 		n.agent.close()
+		n.reloginSurvived = time.Time{}
 	}
 	if _, _, err := d.ctl.run("unmount-all"); err != nil {
 		d.fail("fsck: unmount: %v", err)
@@ -849,9 +889,9 @@ func (d *driver) report() string {
 		return true
 	})
 	sort.Strings(kinds)
-	return fmt.Sprintf("ops=%d unexpected=%d faults=%d cut_short=%d fscks=%d barriers=%d slow_checks=%d slow_during_faults=%d slow_with_stale=%d slowest_converge_ms=%d stalls=%d relogin_survived=%d relogin_stopped=%d edquot=%d quota_drift=%d files=%d snapshots=%d blocks=%d [%s]",
+	return fmt.Sprintf("ops=%d unexpected=%d faults=%d cut_short=%d fscks=%d barriers=%d slow_checks=%d slow_during_faults=%d slow_with_stale=%d slowest_converge_ms=%d stalls=%d relogin_survived=%d relogin_stopped=%d relogin_rekey_stops=%d edquot=%d quota_drift=%d files=%d snapshots=%d blocks=%d [%s]",
 		d.ops.Load(), d.unexpected.Load(), d.faults.Load(), d.resolved.Load(), d.fscks.Load(), d.barriers.Load(), d.slow.Load(), d.slowDuringFault.Load(), d.slowStale.Load(), d.slowestMs.Load(), d.stalls.Load(),
-		d.reloginSurvived.Load(), d.reloginStopped.Load(), d.edquot.Load(), d.quotaDrift.Load(), files, snaps, blocks, strings.Join(kinds, " "))
+		d.reloginSurvived.Load(), d.reloginStopped.Load(), d.reloginRekeyStops.Load(), d.edquot.Load(), d.quotaDrift.Load(), files, snaps, blocks, strings.Join(kinds, " "))
 }
 
 func newDriver(cfg config) (*driver, func(), error) {

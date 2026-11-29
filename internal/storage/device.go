@@ -492,6 +492,17 @@ func (d *Device) SetRekey(rekey func() error) {
 	d.rekey.Store(&rekey)
 }
 
+// RekeyGen goes up on each restored key; read it before the check that finds the key lost, and pass it to Rekey.
+func (d *Device) RekeyGen() uint64 { return d.rekeyGen.Load() }
+
+// Rekey is the rekey a refused write runs, for a loss another check found; one loss is restored once.
+func (d *Device) Rekey(gen uint64, cause error) error {
+	if d.restored(gen, cause) {
+		return nil
+	}
+	return cause
+}
+
 // restored reports, after an I/O that started at rekey generation gen failed with err, EBADE, whether it may run
 // again: another I/O restored this node's access since, or rekey does now. Otherwise it calls the fenced handler.
 func (d *Device) restored(gen uint64, err error) bool {
