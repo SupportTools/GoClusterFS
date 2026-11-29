@@ -6867,10 +6867,59 @@ scenarios:
 
   - id: fencing-session-relogin
     name: A path relogin keeps a node writing, and a preempt of its key is final
-    description: VM 1 mounts on a two-path dm-multipath map while VM 2 holds the reservation; one path logs out and in again under write load and VM 1 keeps writing, with its key listed under the old session and the other path; once LIO's write flag for VM 1 clears, VM 1 registers its key again on the relogged path only and writes on, with three registrations listed; VM 2 then preempts VM 1's key, VM 1 refuses to register it again and stops, VM 2 writes on and replays it, and fsck finds the volume clean
+    description: VM 1 mounts on a two-path dm-multipath map while VM 2 holds the reservation; one path logs out and in again under write load and VM 1 keeps writing, with its key listed under the old session and the other path; VM 1 registers its key again on the relogged path only, within a failure scan or once LIO's write flag for VM 1 clears, and writes on, with three registrations listed; VM 2 then preempts VM 1's key, VM 1 refuses to register it again and stops, VM 2 writes on and replays it, and fsck finds the volume clean
     priority: vm_only
     environments:
       vm: run-vm-tests.sh::test_fencing_session_relogin
+
+  - id: fencing-takeover-after-relogin
+    name: A node that survived a relogin registers its key on the new session and revokes a stalled peer
+    description: VM 1 mounts on a dm-multipath map while VM 2 holds the reservation; VM 1's session logs out and in under write load and VM 1 keeps writing; within a failure scan VM 1 registers its key on the new session, which LIO otherwise leaves only under the old one and from which it refuses preempts; VM 2 is paused with QEMU stop, VM 1 revokes and replays it, VM 2 resumes and stops, its queued write does not land, and fsck finds the volume clean
+    priority: vm_only
+    environments:
+      vm: run-vm-tests.sh::test_fencing_takeover_after_relogin
+
+  - id: fence-preempt-session-unregistered
+    name: A preempt from a session without the node's key says so instead of reporting the node fenced
+    description: On the LIO fake, a node whose session logged out and in gets ErrSessionUnregistered from Preempt, wrapped in ErrNotPreempted while the victim's key is listed and alone once it is gone, never ErrFenced while its own key is listed
+    priority: go_only
+    environments:
+      go: internal/fence/session_test.go::TestPreemptFromASessionWithoutTheKeySaysSo
+
+  - id: fence-session-lost-per-path
+    name: The session check asks each map path on its own
+    description: SessionLost finds the one path of a two-path map that logged out and in, and the path that kept its session keeps its key
+    priority: go_only
+    environments:
+      go: internal/fence/session_test.go::TestSessionLostAsksEachPath
+
+  - id: fence-session-check-relogin-survivor
+    name: The session check lets a relogin survivor revoke a dead peer
+    description: On the LIO fake, a node keeps writing after its session logs out and in, the session check registers its key once through the device's rekey, and the node's preempt then shuts the victim out
+    priority: go_only
+    environments:
+      go: internal/fence/revoke_test.go::TestSessionCheckLetsAReloginSurvivorRevokeADeadPeer
+
+  - id: fence-revoke-rekeys-relogin-survivor
+    name: A refused preempt from a relogged session registers the key and preempts again
+    description: Without a session check first, the preempt finds the lost key, runs the device's rekey once and revokes the victim
+    priority: go_only
+    environments:
+      go: internal/fence/revoke_test.go::TestPreemptRegistersAReloginSurvivorAndRevokes
+
+  - id: fence-one-relogin-one-loss
+    name: A write and the session check that find the same relogin restore the key once
+    description: On a fake that refuses writes from an unregistered session, a refused write and the session check, in order or together, run one re-register and never stop the node through RekeyWindow
+    priority: go_only
+    environments:
+      go: internal/fence/revoke_test.go::TestOneReloginIsOneLoss
+
+  - id: fence-revoke-rekey-outside-quiesce
+    name: The preempt's rekey runs outside the quiesce
+    description: With a write in flight during a preempt that the session's lost key refused, the rekey waits for the quiesce to end instead of deadlocking against the write
+    priority: go_only
+    environments:
+      go: internal/fence/revoke_test.go::TestPreemptRekeysOutsideTheQuiesce
 
   - id: fencing-paused-rekey
     name: A paused node resuming inside a takeover lands no write, on one or two paths

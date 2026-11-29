@@ -19,6 +19,8 @@ var (
 	ErrPartition = fmt.Errorf("%w on a partition, only on the whole disk", ErrUnsupported)
 	// ErrFenced means another node removed this node's key: the storage refuses its writes.
 	ErrFenced = errors.New("this node's reservation key is gone: another node revoked its access to the device")
+	// ErrSessionUnregistered: an iSCSI relogin left the key under the old session; LIO takes such a node's writes but not its preempts.
+	ErrSessionUnregistered = errors.New("this node's session holds no registration of its key, which the device keeps under an earlier session")
 	// ErrNotPreempted wraps a failed preempt after which the device still lists the victim's key: the preempt did not
 	// take effect, and the victim may still write.
 	ErrNotPreempted       = errors.New("the preempt did not take effect: the device still lists the node's key")
@@ -175,7 +177,7 @@ func (p *PR) Preempt(victim uint64) error {
 	}
 	if err := p.reserveIfNone(); err != nil {
 		if errors.Is(err, ErrForeignReservation) && errors.Is(p.dev.register(p.key, p.key, false), ErrReservationConflict) {
-			return p.listedAfter(victim, ErrFenced)
+			return p.refused(victim)
 		}
 		return p.listedAfter(victim, fmt.Errorf("reserving the device before revoking key %#x: %w", victim, err))
 	}
@@ -185,7 +187,7 @@ func (p *PR) Preempt(victim uint64) error {
 	}
 	// A conflict means the victim is gone already or this node's key is: only a registered key can register itself again.
 	if err := p.dev.register(p.key, p.key, false); errors.Is(err, ErrReservationConflict) {
-		return p.listedAfter(victim, ErrFenced)
+		return p.refused(victim)
 	} else if err != nil {
 		return p.listedAfter(victim, err)
 	}
@@ -196,6 +198,25 @@ func (p *PR) Preempt(victim uint64) error {
 		return fmt.Errorf("%w: the device refused the preempt", ErrNotPreempted)
 	}
 	return nil
+}
+
+// refused tells a session that lost the key, while the device still lists it, from a node whose key a peer removed.
+func (p *PR) refused(victim uint64) error {
+	if keys, err := p.dev.readKeys(); err == nil && slices.Contains(keys, p.key) {
+		return p.listedAfter(victim, ErrSessionUnregistered)
+	}
+	return p.listedAfter(victim, ErrFenced)
+}
+
+// SessionLost probes each path on its own, since a dm map drops the key from every path when one path refuses.
+func (p *PR) SessionLost() (bool, error) {
+	paths, closePaths, err := p.Paths()
+	if err != nil {
+		return false, fmt.Errorf("finding the device's paths: %w", err)
+	}
+	defer closePaths()
+	lost, err := lostPaths(paths, p.key)
+	return len(lost) > 0, err
 }
 
 // listedAfter wraps a failed preempt's err in ErrNotPreempted when the device still lists victim's key.

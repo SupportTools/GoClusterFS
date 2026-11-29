@@ -4650,9 +4650,10 @@ writes_go_on() {
 }
 
 # A node on a two-path dm-multipath map keeps writing when one path logs out and in again: LIO takes its writes while
-# the old session's registration stands, and lists the node's key under the old session and the other path. A spare
-# key's removal then clears LIO's write flag for VM 1, as a target that checks writes per session would refuse the
-# relogged path: VM 1 registers its key again on that path only and writes on. VM 2 then preempts the key, as a
+# the old session's registration stands, and lists the node's key under the old session and the other path. VM 1's
+# session check registers its key again on that path only, or, should a spare key's removal clear LIO's write flag for
+# VM 1 first, as a target that checks writes per session would refuse the relogged path, its refused write does; it
+# writes on. VM 2 then preempts the key, as a
 # takeover does. That is final: VM 1 does not register it again and stops, and VM 2 writes on and replays it.
 # Afterwards fsck finds the volume clean.
 test_fencing_session_relogin() {
@@ -4741,6 +4742,90 @@ test_fencing_session_relogin() {
     fi
     iscsi_drop_path 1 1 || result=1
     fencing_restart pr || result=1
+    return $result
+}
+
+# LIO refuses preempts from a relogged session, so VM 1 must register its key there before it can revoke a paused VM 2.
+test_fencing_takeover_after_relogin() {
+    if [[ "$VM_STORAGE" != iscsi || $NODE_COUNT -lt 2 ]]; then
+        log_warn "Skipping: needs VM_STORAGE=iscsi and 2 VMs"
+        return 0
+    fi
+    local survivor=1 victim=2 result=0 vm marker paused byte out mon revoked=0
+    for vm in "$survivor" "$victim"; do
+        if [[ -n "$(mount_pids "$vm")" ]]; then
+            unmount_goclusterfs "$vm" || crash_goclusterfs "$vm" || return 1
+        fi
+        ssh_run "$vm" "fusermount3 -uz ${GOCLUSTERFS_MOUNT} 2>/dev/null; rm -f /tmp/load.stop; true"
+    done
+    ssh_run "$victim" "/usr/local/bin/goclusterfs-fsck -clear-reservations -confirm $(cluster_device) > /dev/null 2>&1; true"
+    setup_goclusterfs "$victim" true "" "" "-fencing=pr" || return 1
+    multipath_over "$survivor" || return 1
+    setup_goclusterfs "$survivor" false "" /dev/mapper/gcfs-mpath || return 1
+    write_load "$survivor"
+    sleep 3
+
+    marker="fencing takeover after relogin $(date +%s)"
+    mark_vm_logs "$marker"
+    relogin_under_map "$survivor" || result=1
+    log_info "VM $survivor logged out and in; registrations: $(registered_initiators | tr '\n' ' ')"
+    writes_go_on "$survivor" "after its session logged out and in" || result=1
+    wait_log "$survivor" "registered it again with every write held" 30 "$marker" || result=1
+    log_info "registrations after the session check: $(registered_initiators | tr '\n' ' ')"
+
+    ssh_run "$victim" "head -c 4096 /dev/zero | tr '\\000' 0 > ${GOCLUSTERFS_MOUNT}/fenced && sync"
+    ssh_run "$victim" "head -c 4096 /dev/zero | tr '\\000' A > /tmp/fenced.A"
+    ssh_run "$survivor" "head -c 4096 /dev/zero | tr '\\000' B > /tmp/fenced.B"
+    ssh_run "$victim" "nohup sh -c 'while dd if=/tmp/fenced.A of=${GOCLUSTERFS_MOUNT}/fenced bs=4096 count=1 conv=notrunc,fsync 2>/dev/null; do :; done' < /dev/null > /dev/null 2>&1 &"
+    sleep 2
+    paused="fencing takeover after relogin: VM $victim paused $(date +%s)"
+    mark_vm_logs "$paused"
+    mon=$(get_vm_monitor_socket "$victim")
+    echo stop | nc -U -q1 "$mon" > /dev/null
+    if wait_log "$survivor" "Revoked node" 90 "$paused"; then
+        revoked=1
+        wait_log "$survivor" "\[Recovery\] Completed\|Journal is clean" 90 "$paused" || result=1
+        ssh_run "$survivor" "dd if=/tmp/fenced.B of=${GOCLUSTERFS_MOUNT}/fenced bs=4096 count=1 conv=notrunc,fsync 2>/dev/null" || result=1
+    else
+        log_error "VM $survivor did not revoke VM $victim: $(sed -n "/$paused/,\$p" "$(get_vm_mount_log "$survivor")" | grep 'Not recovering' | tail -1)"
+        result=1
+    fi
+    echo cont | nc -U -q1 "$mon" > /dev/null
+    if ! wait_stopped "$victim" 30; then
+        log_error "VM $victim still runs 30s after it resumed"
+        result=1
+    fi
+    if [[ $revoked -eq 1 ]]; then
+        byte=$(fenced_file_byte "$survivor")
+        if [[ "$byte" != B ]]; then
+            log_error "the file starts with '$byte', want VM $survivor's B: VM $victim landed a write after the takeover"
+            result=1
+        fi
+        writes_go_on "$survivor" "after it took VM $victim over" || result=1
+    fi
+
+    ssh_run "$victim" "pkill -f 'of=${GOCLUSTERFS_MOUNT}/fence[d]'; true"
+    ssh_run "$survivor" "touch /tmp/load.stop"
+    sleep 1
+    log_info "writes on VM $survivor: $(ssh_run "$survivor" 'sort /tmp/load.out | uniq -c | tr "\n" " "')"
+    if [[ -n "$(mount_pids "$victim")" ]]; then
+        crash_goclusterfs "$victim" || result=1
+    fi
+    ssh_run "$victim" "fusermount3 -uz ${GOCLUSTERFS_MOUNT} 2>/dev/null; true"
+    unmount_goclusterfs "$survivor" || crash_goclusterfs "$survivor" || result=1
+    out=$(ssh_run "$victim" "/usr/local/bin/goclusterfs-fsck $(cluster_device) 2>&1; echo rc=\$?")
+    if [[ "$out" != *"rc=0" ]]; then
+        log_error "fsck after the takeover is not clean: $out"
+        result=1
+    fi
+    if ! remove_map "$survivor"; then
+        log_warn "VM $survivor: restarting it, since its map gcfs-mpath stays busy"
+        kill_vm "$survivor"
+        { start_vm "$survivor" && wait_vm_healthy "$survivor" 120; } || result=1
+    fi
+    relogin_iscsi "$survivor" || result=1
+    fencing_restart pr || result=1
+    [[ $result -eq 0 ]] && log_info "VM $survivor registered its key on its new session and revoked VM $victim"
     return $result
 }
 
@@ -6266,6 +6351,7 @@ main() {
     run_test "Fencing: Relogin Then Remount" test_fencing_relogin_remount
     run_test "Fencing: Reservation Self-Test" test_fencing_reservation_self_test
     run_test "Fencing: Session Relogin" test_fencing_session_relogin
+    run_test "Fencing: Takeover After Relogin" test_fencing_takeover_after_relogin
     run_test "Fencing: Paused Rekey" test_fencing_paused_rekey
     run_test "Fencing: Lost Reservation" test_fencing_lost_reservation
     run_test "Fencing: Rejoin After Relogin And Kill" test_fencing_rejoin_relogin_kill
