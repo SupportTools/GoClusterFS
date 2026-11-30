@@ -52,6 +52,15 @@ func (rctx *RecoveryContext) ReleaseReserved(ctx context.Context) ReleaseFunc {
 	}
 }
 
+// releaseReservedFor is ReleaseReserved in a replay of the dead node in slot: if this node dies between the free and
+// the completion, the bitmap lock stays in the dead node's slot until that slot's next replay.
+func (rctx *RecoveryContext) releaseReservedFor(ctx context.Context, owner [16]byte, slot int) ReleaseFunc {
+	return func(blocks []uint64, complete func() error) error {
+		log.Printf("[Recovery] Freeing %d reserved blocks the node never used", len(blocks))
+		return rctx.BitmapMgr.FreeBeforeEndFor(ctx, blocks, owner, slot, complete, rctx.halt)
+	}
+}
+
 func (rctx *RecoveryContext) halt(err error) {
 	if rctx.Halt != nil {
 		rctx.Halt(err)
@@ -146,7 +155,7 @@ func ReplayJournal(ctx context.Context, rctx *RecoveryContext, info *node.Failed
 		return nil
 	}
 
-	stats, err := RecoverReleasing(region, handler, info.CheckLease, rctx.ReleaseReserved(ctx))
+	stats, err := RecoverReleasing(region, handler, info.CheckLease, rctx.releaseReservedFor(ctx, info.UUID, info.SlotIndex))
 	if err != nil {
 		return result, fmt.Errorf("journal recovery failed: %w", err)
 	}

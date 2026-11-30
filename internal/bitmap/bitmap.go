@@ -638,6 +638,18 @@ var ErrHalted = errors.New("halted holding the bitmap lock")
 // in one hold of the bitmap lock: a dead node's locks stay held until its replay, which frees the blocks again. A
 // failed step marks the blocks allocated again; if that fails too, halt runs and the lock stays held.
 func (r *Region) FreeBeforeEnd(ctx context.Context, blocks []uint64, end func() error, halt func(error)) error {
+	return r.freeBeforeEnd(ctx, blocks, end, halt, nil)
+}
+
+// FreeBeforeEndFor is FreeBeforeEnd in a replay of the dead node in ownerSlot: the bitmap lock also stays in that slot
+// until end returns, so if this node dies first, peers wait for that slot's next replay, which frees the blocks again.
+func (r *Region) FreeBeforeEndFor(ctx context.Context, blocks []uint64, owner [16]byte, ownerSlot int, end func() error, halt func(error)) error {
+	return r.freeBeforeEnd(ctx, blocks, end, halt, func() (func() error, error) {
+		return r.lockMgr.KeepFor(lock.LockTypeBlockBitmap, 0, owner, ownerSlot)
+	})
+}
+
+func (r *Region) freeBeforeEnd(ctx context.Context, blocks []uint64, end func() error, halt func(error), keep func() (func() error, error)) (err error) {
 	if r.lockMgr != nil {
 		if err := r.lockMgr.Acquire(ctx, lock.LockTypeBlockBitmap, 0, lock.LockModeExclusive); err != nil {
 			return fmt.Errorf("failed to acquire bitmap lock: %w", err)
@@ -649,6 +661,20 @@ func (r *Region) FreeBeforeEnd(ctx context.Context, blocks []uint64, end func() 
 			r.unlock()
 		}
 	}()
+	if keep != nil && r.lockMgr != nil {
+		clearKept, keepErr := keep()
+		if keepErr != nil {
+			return fmt.Errorf("keeping the bitmap lock in the dead node's slot: %w", keepErr)
+		}
+		defer func() {
+			if !held {
+				return
+			}
+			if clearErr := clearKept(); clearErr != nil && err == nil {
+				err = fmt.Errorf("clearing the bitmap lock kept in the dead node's slot: %w", clearErr)
+			}
+		}()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

@@ -4786,6 +4786,13 @@ scenarios:
     environments:
       go: internal/goclusterfs/reserve_return_crash_test.go::TestReplayStoppedBeforeResetLeaksNoReserve
 
+  - id: replayer-death-keeps-reserve-free-locked
+    name: A peer replayer that dies between its reserve free and completion keeps peers out
+    description: A peer's replay frees a dead node's unused reserve and dies before the completion lands; the bitmap lock it kept in the dead node's slot keeps peers off the freed blocks after the replayer's own journal is replayed, until the dead node's journal is replayed again
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/reserve_replayer_death_test.go::TestReplayerDeathBetweenFreeAndCompletionKeepsPeersOut
+
   - id: power-cut-reserved-write-copies
     name: Power cut during a reserved write that copies
     description: Power fails at every write of a write that maps a reserved block and copies a shared one; the file and its snapshot keep their data
