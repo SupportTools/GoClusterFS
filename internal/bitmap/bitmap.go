@@ -628,7 +628,81 @@ func (r *Region) flipBits(ctx context.Context, blocks []uint64, allocated bool) 
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.flipLocked(blocks, allocated)
+}
 
+// ErrHalted means FreeBeforeEnd could not undo a free whose record stays open, so it kept the bitmap lock.
+var ErrHalted = errors.New("halted holding the bitmap lock")
+
+// FreeBeforeEnd frees blocks a pending journal record lists, flushes, and calls end to make the record's end durable,
+// in one hold of the bitmap lock: a dead node's locks stay held until its replay, which frees the blocks again. A
+// failed step marks the blocks allocated again; if that fails too, halt runs and the lock stays held.
+func (r *Region) FreeBeforeEnd(ctx context.Context, blocks []uint64, end func() error, halt func(error)) error {
+	return r.freeBeforeEnd(ctx, blocks, end, halt, nil)
+}
+
+// FreeBeforeEndFor is FreeBeforeEnd in a replay of the dead node in ownerSlot: the bitmap lock also stays in that slot
+// until end returns, so if this node dies first, peers wait for that slot's next replay, which frees the blocks again.
+func (r *Region) FreeBeforeEndFor(ctx context.Context, blocks []uint64, owner [16]byte, ownerSlot int, end func() error, halt func(error)) error {
+	return r.freeBeforeEnd(ctx, blocks, end, halt, func() (func() error, error) {
+		return r.lockMgr.KeepFor(lock.LockTypeBlockBitmap, 0, owner, ownerSlot)
+	})
+}
+
+func (r *Region) freeBeforeEnd(ctx context.Context, blocks []uint64, end func() error, halt func(error), keep func() (func() error, error)) (err error) {
+	if r.lockMgr != nil {
+		if err := r.lockMgr.Acquire(ctx, lock.LockTypeBlockBitmap, 0, lock.LockModeExclusive); err != nil {
+			return fmt.Errorf("failed to acquire bitmap lock: %w", err)
+		}
+	}
+	held := r.lockMgr != nil
+	defer func() {
+		if held {
+			r.unlock()
+		}
+	}()
+	if keep != nil && r.lockMgr != nil {
+		clearKept, keepErr := keep()
+		if keepErr != nil {
+			return fmt.Errorf("keeping the bitmap lock in the dead node's slot: %w", keepErr)
+		}
+		defer func() {
+			if !held {
+				return
+			}
+			if clearErr := clearKept(); clearErr != nil && err == nil {
+				err = fmt.Errorf("clearing the bitmap lock kept in the dead node's slot: %w", clearErr)
+			}
+		}()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	freed, err := r.flipLocked(blocks, false)
+	if err == nil {
+		err = r.dev.Sync()
+	}
+	if err == nil {
+		err = end()
+	}
+	if err == nil {
+		if r.trimMgr != nil {
+			for _, b := range freed {
+				r.trimMgr.Queue(b)
+			}
+		}
+		return nil
+	}
+	if _, undoErr := r.flipLocked(freed, true); undoErr != nil {
+		held = false
+		halt(fmt.Errorf("%w; marking %d freed blocks allocated again failed: %v", err, len(freed), undoErr))
+		return fmt.Errorf("%w: %w", ErrHalted, err)
+	}
+	return err
+}
+
+// flipLocked is flipBits for a caller that holds the bitmap lock and r.mu.
+func (r *Region) flipLocked(blocks []uint64, allocated bool) ([]uint64, error) {
 	bySector := make(map[uint64][]uint64)
 	for _, b := range blocks {
 		if b < r.totalBlocks {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/supporttools/GoClusterFS/internal/bitmap"
 	"github.com/supporttools/GoClusterFS/internal/journal"
 )
 
@@ -16,6 +17,10 @@ type fakeBitmap struct {
 	total uint64
 	free  []uint64
 	gate  chan struct{} // when set, Reserve waits on it, as for a busy bitmap lock
+	j     *fakeJournal
+	// returning, when set, makes FreeBeforeEnd wait on it, as for a busy bitmap lock
+	returning chan struct{}
+	undoErr   error
 }
 
 func newFakeBitmap(total, used uint64) *fakeBitmap {
@@ -39,6 +44,27 @@ func (b *fakeBitmap) Reserve(_ context.Context, n int, record func([]uint64) boo
 	}
 	b.free = b.free[n:]
 	return picked, nil
+}
+
+func (b *fakeBitmap) FreeBeforeEnd(_ context.Context, blocks []uint64, end func() error, halt func(error)) error {
+	if b.returning != nil {
+		<-b.returning
+	}
+	b.j.event("free")
+	b.give(blocks)
+	err := end()
+	if err == nil {
+		return nil
+	}
+	if b.undoErr != nil {
+		halt(b.undoErr)
+		return bitmap.ErrHalted
+	}
+	b.j.event("undo")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.free = slices.DeleteFunc(b.free, func(x uint64) bool { return slices.Contains(blocks, x) })
+	return err
 }
 
 func (b *fakeBitmap) FreeCount() uint64 {
@@ -139,6 +165,7 @@ func (j *fakeJournal) set(f func(*fakeJournal)) {
 }
 
 func newManager(size int, bm *fakeBitmap, j *fakeJournal) *Manager {
+	bm.j = j
 	return New(Config{Size: size, Idle: time.Hour}, bm, j, func(_ context.Context, blocks []uint64) {
 		if j.freeingBlock != nil {
 			<-j.freeingBlock
@@ -194,9 +221,8 @@ func TestReserveSize(t *testing.T) {
 	}
 }
 
-// Giving the reserve back ends its record before it frees anything, so a crash
-// in between leaks blocks instead of letting replay free them twice.
-func TestReturnEndsRecordBeforeFreeing(t *testing.T) {
+// Giving the reserve back frees its blocks, then ends its record, in one hold of the bitmap lock.
+func TestReturnFreesThenEndsRecord(t *testing.T) {
 	bm, j := newFakeBitmap(10000, 0), &fakeJournal{}
 	m := newManager(8, bm, j)
 	b := take(t, m)
@@ -205,7 +231,7 @@ func TestReturnEndsRecordBeforeFreeing(t *testing.T) {
 	}
 	j.take()
 	m.ReturnAll(context.Background())
-	expectEvents(t, j, "return", "complete", "free")
+	expectEvents(t, j, "return", "free", "complete")
 	if got := bm.FreeCount(); got != 10000-1 {
 		t.Errorf("%d free blocks after the return, want %d", got, 10000-1)
 	}
@@ -219,7 +245,7 @@ func TestBlockHandedBackAfterReturnIsFreed(t *testing.T) {
 	b := take(t, m)
 	j.take()
 	m.ReturnAll(context.Background())
-	expectEvents(t, j, "return", "complete", "free")
+	expectEvents(t, j, "return", "free", "complete")
 	m.Untake(b)
 	m.ReturnAll(context.Background())
 	expectEvents(t, j, "second return", "free")
@@ -327,12 +353,36 @@ func TestRecordReopenedAfterFailedRefreshEnds(t *testing.T) {
 	}
 }
 
-// An allocation waiting for peers' reserves never waits for endMu, and record
-// ends never wait for frees: a holder of either may be stuck on the bitmap lock.
+// An allocation waiting for peers' reserves never waits for a return stuck on the bitmap lock, and record ends never
+// wait for the free of a block handed back after its record ended.
 func TestWaitForPeersAndEndsDoNotWaitForFrees(t *testing.T) {
 	bm, j := newFakeBitmap(10000, 0), &fakeJournal{}
 	m := newManager(8, bm, j)
+	b := take(t, m)
+	m.ReturnAll(context.Background())
+	m.Untake(b)
+
+	bm.returning = make(chan struct{})
 	m.Untake(take(t, m))
+	stuck := make(chan struct{})
+	go func() {
+		defer close(stuck)
+		m.ReturnAll(context.Background())
+	}()
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		m.WaitForPeers(context.Background(), 0)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForPeers waited for a return stuck on the bitmap lock")
+	}
+	close(bm.returning)
+	<-stuck
+	bm.returning = nil
+	m.Untake(b)
 
 	j.freeingBlock = make(chan struct{})
 	returned := make(chan struct{})
@@ -368,13 +418,35 @@ func TestFailedEndKeepsBlocks(t *testing.T) {
 	j.take()
 	j.set(func(j *fakeJournal) { j.completeErr = journal.ErrJournalFull })
 	m.ReturnAll(context.Background())
-	expectEvents(t, j, "failed return")
+	expectEvents(t, j, "failed return", "free", "undo")
 	if got := m.Stats().Blocks; got != 8 {
 		t.Errorf("%d blocks in reserve after a failed return, want 8", got)
 	}
+	if got := bm.FreeCount(); got != 10000-8 {
+		t.Errorf("%d free blocks after a failed return, want %d", got, 10000-8)
+	}
 	j.set(func(j *fakeJournal) { j.completeErr = nil })
 	m.ReturnAll(context.Background())
-	expectEvents(t, j, "retried return", "complete", "free")
+	expectEvents(t, j, "retried return", "free", "complete")
+}
+
+// A return whose end fails and whose free cannot be undone stops the node and keeps nothing in reserve, since the
+// blocks are free on disk while their record is open.
+func TestReturnStopsNodeWhenFreeCannotBeUndone(t *testing.T) {
+	bm, j := newFakeBitmap(10000, 0), &fakeJournal{}
+	m := newManager(8, bm, j)
+	m.Untake(take(t, m))
+	var halted error
+	m.SetHalt(func(err error) { halted = err })
+	bm.undoErr = errors.New("bitmap write failed")
+	j.set(func(j *fakeJournal) { j.completeErr = errors.New("journal write failed") })
+	m.ReturnAll(context.Background())
+	if halted == nil {
+		t.Fatal("the node kept running after a return it could neither finish nor undo")
+	}
+	if got := m.Stats().Blocks; got != 0 {
+		t.Errorf("%d blocks back in reserve after the halt, want 0", got)
+	}
 }
 
 // A record is renewed once it is a quarter of the journal behind the tail. If the
@@ -400,7 +472,7 @@ func TestRefreshRenewsAnOldRecord(t *testing.T) {
 
 	j.set(func(j *fakeJournal) { j.completeErr = nil })
 	m.ReturnAll(context.Background())
-	expectEvents(t, j, "return after the end works", "complete", "complete", "free")
+	expectEvents(t, j, "return after the end works", "complete", "free", "complete")
 }
 
 // A record whose blocks are all handed out and far behind the tail ends, so a

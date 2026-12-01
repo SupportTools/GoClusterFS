@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/supporttools/GoClusterFS/internal/bitmap"
 	"github.com/supporttools/GoClusterFS/internal/journal"
 )
 
@@ -28,6 +29,7 @@ func DefaultBlocks(blockSize uint64) int {
 
 type Bitmap interface {
 	Reserve(ctx context.Context, n int, record func([]uint64) (keep bool), end func() error) ([]uint64, error)
+	FreeBeforeEnd(ctx context.Context, blocks []uint64, end func() error, halt func(error)) error
 	FreeCount() uint64
 	TotalBlocks() uint64
 }
@@ -79,6 +81,7 @@ type Manager struct {
 	release   func(ctx context.Context, blocks []uint64)
 	liveNodes func() int
 	broadcast func()
+	halt      func(error)
 
 	endMu sync.Mutex
 
@@ -117,6 +120,19 @@ func New(cfg Config, bm Bitmap, j Journal, release func(context.Context, []uint6
 
 func (m *Manager) SetBroadcast(fn func()) {
 	m.broadcast = fn
+}
+
+// SetHalt sets how the node stops when a return can neither finish nor be undone; fn must not return.
+func (m *Manager) SetHalt(fn func(error)) {
+	m.halt = fn
+}
+
+func (m *Manager) stopNode(err error) {
+	if m.halt != nil {
+		m.halt(err)
+		return
+	}
+	log.Fatalf("[reserve] stopping with the bitmap lock held: %v", err)
 }
 
 // Take reports false when reserves are off or space is low; the caller then uses
@@ -205,18 +221,18 @@ func (m *Manager) Logged(blocks []uint64, log func() error) error {
 	return err
 }
 
-// ReturnAll gives the untaken blocks back. Each record ends before its blocks are
-// freed, so a crash in between leaks them instead of replay freeing them twice.
-// The frees run after endMu is dropped, so its holders wait only for the journal.
+// ReturnAll gives the untaken blocks back. Each record's blocks are freed and the
+// record ended in one hold of the bitmap lock, so a crash leaks nothing and replay
+// frees nothing another node could have allocated.
 func (m *Manager) ReturnAll(ctx context.Context) {
-	freed, ended := m.endForReturn()
-	m.free(ctx, freed)
+	orphans, ended := m.endForReturn(ctx)
+	m.free(ctx, orphans)
 	if ended {
 		m.returns.Add(1)
 	}
 }
 
-func (m *Manager) endForReturn() (freed []uint64, ended bool) {
+func (m *Manager) endForReturn(ctx context.Context) (orphans []uint64, ended bool) {
 	m.endMu.Lock()
 	defer m.endMu.Unlock()
 	m.endUsed()
@@ -225,15 +241,20 @@ func (m *Manager) endForReturn() (freed []uint64, ended bool) {
 	}
 	groups := m.takeUntaken(func(*record) bool { return true }, false)
 	for r, blocks := range groups {
-		if err := m.j.CompleteIntentDurable(r.seq); err != nil {
-			log.Printf("[reserve] keeping %d reserved blocks: ending record %d failed: %v", len(blocks), r.seq, err)
+		err := m.bm.FreeBeforeEnd(context.WithoutCancel(ctx), blocks, func() error { return m.j.CompleteIntentDurable(r.seq) }, m.stopNode)
+		if errors.Is(err, bitmap.ErrHalted) {
+			return nil, ended
+		}
+		if err != nil {
+			log.Printf("[reserve] keeping %d reserved blocks: returning record %d failed: %v", len(blocks), r.seq, err)
 			m.reopen(r, blocks)
 			continue
 		}
 		m.finishEnd(r)
-		freed, ended = append(freed, blocks...), true
+		m.adjustFree(len(blocks))
+		ended = true
 	}
-	return append(freed, m.takeOrphans()...), ended
+	return m.takeOrphans(), ended
 }
 
 // Refresh moves the untaken blocks of records far behind the journal tail into a

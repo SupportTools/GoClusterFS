@@ -4501,7 +4501,7 @@ scenarios:
 
   - id: reserve-released-once
     name: Replay frees unused reserved blocks once
-    description: Recovery passes the unused reserved blocks to release once, after the transactions, then resets the journal
+    description: Recovery passes the unused reserved blocks to release once, before the transactions, completes their reserve records before release returns, then resets the journal
     priority: go_only
     environments:
       go: internal/journal/reserve_test.go::TestRecoverReleasingFreesUnusedReservedOnce
@@ -4549,11 +4549,18 @@ scenarios:
       go: internal/reserve/reserve_test.go::TestReserveSize
 
   - id: reserve-return-order
-    name: Reserve return ends its record first
-    description: Giving the reserve back ends its journal record before freeing blocks, so a crash in between leaks rather than double-frees
+    name: Reserve return frees, then ends its record
+    description: Giving the reserve back frees its blocks, then ends its journal record, in one hold of the bitmap lock
     priority: go_only
     environments:
-      go: internal/reserve/reserve_test.go::TestReturnEndsRecordBeforeFreeing
+      go: internal/reserve/reserve_test.go::TestReturnFreesThenEndsRecord
+
+  - id: reserve-return-halts-when-undo-fails
+    name: Return that cannot be undone stops the node
+    description: A return whose record end fails and whose free cannot be undone stops the node and keeps nothing in reserve
+    priority: go_only
+    environments:
+      go: internal/reserve/reserve_test.go::TestReturnStopsNodeWhenFreeCannotBeUndone
 
   - id: reserve-return-handed-out
     name: Block handed back after a return is freed
@@ -4675,8 +4682,8 @@ scenarios:
       go: internal/reserve/reserve_test.go::TestRecordReopenedAfterFailedRefreshEnds
 
   - id: reserve-ends-skip-frees
-    name: Record ends and peer waits never wait for frees
-    description: While a return's free waits for the bitmap lock, tidy, refresh and WaitForPeers (even with endMu held) all finish
+    name: Peer waits never wait for a stuck return, and record ends never wait for orphan frees
+    description: WaitForPeers finishes while a return waits for the bitmap lock; tidy, refresh and WaitForPeers with endMu held finish while the free of a block handed back after its record ended waits
     priority: go_only
     environments:
       go: internal/reserve/reserve_test.go::TestWaitForPeersAndEndsDoNotWaitForFrees
@@ -4753,10 +4760,38 @@ scenarios:
 
   - id: power-cut-reserve-return
     name: Power cut during a reserve return
-    description: Power fails at every write of giving the reserve back; files keep their data and fsck finds nothing but leaks
+    description: Power fails at every write of giving the reserve back; files keep their data, and replay leaves no reserved block leaked
     priority: go_only
     environments:
       go: internal/goclusterfs/reserve_power_cut_test.go::TestPowerCutDuringReserveReturn
+
+  - id: reserve-return-halt-holds-bitmap-lock
+    name: A return that cannot be undone halts holding the bitmap lock
+    description: A return frees its blocks, then fails to end the record and to mark the blocks allocated again; the node stops with the bitmap lock held, no peer allocates until its replay, and nothing leaks
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/reserve_return_crash_test.go::TestReturnThatCannotBeUndoneHaltsHoldingTheBitmapLock
+
+  - id: replay-reserve-free-excludes-peers
+    name: No peer allocates between a replay's reserve free and its completion
+    description: A dead node's cached bitmap claim stays on disk; no peer allocates until its replay frees the unused reserve and completes the reserve record, and a later replay frees nothing the peer allocated
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/reserve_return_crash_test.go::TestPeerCannotAllocateBetweenReplayFreeAndCompletion
+
+  - id: replay-stopped-leaks-no-reserve
+    name: A replay stopped before its reset leaks no reserve
+    description: A replay that stops after moving the head past the reserve record already freed the unused reserve and completed its record, so the next replay frees nothing again and nothing leaks
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/reserve_return_crash_test.go::TestReplayStoppedBeforeResetLeaksNoReserve
+
+  - id: replayer-death-keeps-reserve-free-locked
+    name: A peer replayer that dies between its reserve free and completion keeps peers out
+    description: A peer's replay frees a dead node's unused reserve and dies before the completion lands; the bitmap lock it kept in the dead node's slot keeps peers off the freed blocks after the replayer's own journal is replayed, until the dead node's journal is replayed again
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/reserve_replayer_death_test.go::TestReplayerDeathBetweenFreeAndCompletionKeepsPeersOut
 
   - id: power-cut-reserved-write-copies
     name: Power cut during a reserved write that copies

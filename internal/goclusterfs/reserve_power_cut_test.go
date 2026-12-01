@@ -93,9 +93,8 @@ func TestPowerCutDuringTwoBlockWriteFromReserve(t *testing.T) {
 	})
 }
 
-// Power fails while the node gives its reserve back. Files keep their data,
-// and no block is both free and mapped; a cut between ending the record and
-// freeing the blocks leaks them, which repair reclaims.
+// Power fails while the node gives its reserve back. Files keep their data, and
+// replay leaves no reserved block leaked and none both free and mapped.
 func TestPowerCutDuringReserveReturn(t *testing.T) {
 	data := pattern(7, 4096)
 	var res *reserve.Manager
@@ -107,6 +106,7 @@ func TestPowerCutDuringReserveReturn(t *testing.T) {
 		op: func(fsys *FS, _ *power) {
 			res.ReturnAll(context.Background())
 		},
+		afterMount: expectNoLeaks,
 		check: func(t *testing.T, fsys *FS) {
 			checkFile(t, lookupFile(t, fsys, "f"), data)
 		},
