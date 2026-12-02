@@ -2620,15 +2620,16 @@ func (f *File) mapReadyBlockLocked(ctx context.Context, ino *inode.Inode, blockN
 	if f.fs.reserve == nil || !lockHeld || noReserve(ctx) {
 		return nil, false
 	}
-	if need, err := f.fs.extentMgr.TreeBlocksForInsert(ino); err != nil || need > 0 {
+	ext := &extent.Extent{LogicalBlock: blockNum, Length: 1, Flags: extent.FlagAllocated}
+	if need, err := f.fs.extentMgr.TreeBlocksToInsert(ino, *ext); err != nil || need > 0 {
 		return nil, false
 	}
 	b, ok := f.fs.reserve.TakeReady()
 	if !ok {
 		return nil, false
 	}
-	ext := &extent.Extent{LogicalBlock: blockNum, PhysicalBlock: b, Length: 1, Flags: extent.FlagAllocated}
-	if err := f.fs.extentMgr.Insert(ctx, ino, ext); err != nil {
+	ext.PhysicalBlock = b
+	if err := f.fs.extentMgr.Insert(extent.NoTreeAllocation(ctx), ino, ext); err != nil {
 		f.fs.reserve.Untake(b)
 		return nil, false
 	}

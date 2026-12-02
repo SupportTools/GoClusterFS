@@ -666,6 +666,33 @@ func (m *Manager) TreeBlocksForInsert(ino *inode.Inode) (int, error) {
 	return m.treeBlocksForInsert(ino)
 }
 
+// TreeBlocksToInsert counts the tree blocks inserting x into ino takes now: past one leaf, one per full leaf x lands in.
+func (m *Manager) TreeBlocksToInsert(ino *inode.Inode, x Extent) (int, error) {
+	leaves, err := m.layout(ino)
+	if err != nil || len(leaves) <= 1 {
+		return m.treeBlocksForInsert(ino)
+	}
+	need := 0
+	for i := route(leaves, x.LogicalBlock); ; i++ {
+		if leaves[i].size() >= m.leafCap {
+			need++
+		}
+		if i+1 >= len(leaves) || leaves[i+1].first >= x.LogicalBlock+x.Length || x.Flags&FlagSFB != 0 {
+			return need, nil
+		}
+	}
+}
+
+type noTreeAllocationKey struct{}
+
+// ErrTreeBlockNeeded is an insert under NoTreeAllocation that needed a new extent tree block.
+var ErrTreeBlockNeeded = errors.New("the insert needs a new extent tree block")
+
+// NoTreeAllocation is for a caller holding an inode lock: an insert that needs a tree block fails instead of taking the bitmap lock.
+func NoTreeAllocation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noTreeAllocationKey{}, true)
+}
+
 func (m *Manager) treeBlocksForInsert(ino *inode.Inode) (int, error) {
 	leaves, err := m.layout(ino)
 	if err != nil {
@@ -702,6 +729,14 @@ func (m *Manager) allocTreeBlocks(ctx context.Context, n int) ([]uint64, error) 
 		out = append(out, r.blocks[len(r.blocks)-k:]...)
 		r.blocks = r.blocks[:len(r.blocks)-k]
 		r.mu.Unlock()
+	}
+	if len(out) < n && ctx.Value(noTreeAllocationKey{}) != nil {
+		if r != nil {
+			r.mu.Lock()
+			r.blocks = append(r.blocks, out...)
+			r.mu.Unlock()
+		}
+		return nil, ErrTreeBlockNeeded
 	}
 	if len(out) < n {
 		more, err := m.bitmap.AllocRuns(ctx, n-len(out), int(NodeBlocks(m.blockSize)))
