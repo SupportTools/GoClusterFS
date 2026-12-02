@@ -167,7 +167,7 @@ Next to a node of a build from before cluster-wide flock, the message reads `nod
 
 **Symptom**: File operations hang. A signal to the waiting program does not end the wait; `SIGKILL` does. The mount log shows one of:
 
-- `[WARN] lock: gave up waiting ...` naming the holder: a live node held the lock for 30 seconds. The operation fails with EIO, or with ENOSPC if it was allocating blocks.
+- `[WARN] lock: gave up waiting ...` naming the holder: a live node held the lock for 30 seconds, or 5 minutes for a file's I/O lock. The operation fails with EIO, or with ENOSPC if it was allocating blocks.
 - `[WARN] lock: ... which holds it and is failing or being recovered; waiting until its journal replay ends`, every 30 seconds: the holder failed. The wait has no time limit and ends when another node has replayed the failed node's journal. An operation that already holds another lock lets go of its locks instead, since the replay may need one, then waits and retries, so it does not fail.
 
 **Causes**:
@@ -243,7 +243,7 @@ lsof +D /mnt/fs | grep deleted
 1. Underlying storage failure
 2. Network issue (for remote storage)
 3. Filesystem corruption
-4. A lock wait gave up after 30 seconds because other nodes kept the lock busy. The mount log shows `[WARN] lock: gave up waiting` and names the holder.
+4. A lock wait gave up after 30 seconds, or 5 minutes for a file's I/O lock, because other nodes kept the lock busy. The mount log shows `[WARN] lock: gave up waiting` and names the holder.
 
 **Solutions**:
 ```bash

@@ -90,6 +90,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- A read, write, truncate, fallocate, snapshot or clone now waits up to 5 minutes (`FileIOTimeout`) for its file's I/O lock while another live node holds it, instead of 30 seconds. It logs the holder every 30 seconds while it waits. A node holds the lock for a whole request, and files whose locks share one of the 39 records wait for each other's requests across nodes. With 12 busy files per node on 3 nodes, 8 KB blocks and nonstop 1 MB writes, a request held its record for up to 196 seconds, and 193 such waits failed with EIO in 10 minutes. Other lock waits keep the 30-second limit.
 - The mount serves `flock(2)` on its files instead of the kernel, which it asks for with go-fuse's `ExtraCapabilities`. `/proc/locks` and `lslocks` no longer list flocks; fcntl locks stay in the kernel and still show there.
 - go-fuse is upgraded from v2.9.0 to v2.12.1.
 - Writes handle contiguous blocks as one run instead of block by block. An overwrite of blocks one extent maps takes one in-place check and one device write; new blocks that follow each other on the device are written together; and a first write into `fallocate`d blocks clears the whole range it covers at once. At 8 KB blocks, a 512 MB overwrite with 128 KB writes went from 57 to 257 MB/s on a tmpfs-backed volume, the same as at 1 MB, and writing into a `fallocate`d 512 MB file from 43 to 456 MB/s.

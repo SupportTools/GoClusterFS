@@ -7746,6 +7746,20 @@ scenarios:
     environments:
       go: internal/lock/file_io_test.go::TestHeldSinceMovesOnlyWhenAnotherNodeCouldHaveWritten
 
+  - id: lock-file-io-wait-outlasts-acquire-timeout
+    name: A file I/O wait outlasts the acquire timeout
+    description: A node waits for a file I/O lock another node keeps for five times the acquire timeout and gets it without an error once the holder releases, since a holder keeps the lock for a whole request
+    priority: go_only
+    environments:
+      go: internal/lock/file_io_test.go::TestFileIOWaitOutlastsAcquireTimeout
+
+  - id: lock-file-io-wait-gives-up-at-its-limit
+    name: A file I/O wait gives up at its own limit and names the holder
+    description: A file I/O wait on a holder that never releases fails with ErrLockTimeout no sooner than the file I/O timeout, and logs the holder each acquire timeout while it waits
+    priority: go_only
+    environments:
+      go: internal/lock/file_io_test.go::TestFileIOWaitGivesUpAtItsOwnLimit
+
   - id: register-refuses-other-lock-layout
     name: Register refuses to join while a live node has another lock layout
     description: A node whose build maps locks to records differently does not register while a node with another lock layout heartbeats; the error names that node and slot
