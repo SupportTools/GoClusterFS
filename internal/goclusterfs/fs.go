@@ -52,7 +52,8 @@ var errRetryWrite = errors.New("retry write operation")
 var errGrowsFile = errors.New("the write now grows the file")
 
 // errJournalRoom means the journal had no room for a record naming the reserve blocks a write used. The write took
-// back what it had not saved; written again without the reserve, it commits only its main record.
+// back what it had not saved; written again without the reserve, it commits only its main record, into the room its
+// earlier records left.
 var errJournalRoom = errors.New("no journal room for the reserve blocks a write used")
 
 type noReserveKey struct{}
@@ -1007,6 +1008,12 @@ func (f *FS) admitOp(ctx context.Context, sizes ...uint32) (context.Context, fun
 func (f *FS) commit(ctx context.Context, txn *journal.Transaction) (uint64, error) {
 	a, _ := ctx.Value(opRoomKey{}).(*journal.Admission)
 	return f.journal.CommitAdmitted(a, txn)
+}
+
+// commitSparingLast is commit for a record that leaves its operation's largest room to the operation's last record.
+func (f *FS) commitSparingLast(ctx context.Context, txn *journal.Transaction) (uint64, error) {
+	a, _ := ctx.Value(opRoomKey{}).(*journal.Admission)
+	return f.journal.CommitSparingLast(a, txn)
 }
 
 // writeRecordBounds bounds the records a write of n bytes commits: its main record, with an extent per block it may
@@ -2407,37 +2414,19 @@ func (f *File) wrote(ino *inode.Inode, start time.Time) {
 // Write writes file data.
 // Uses an optimistic retry pattern to handle concurrent modifications from other nodes.
 func (f *File) Write(ctx context.Context, fh fs.FileHandle, data []byte, off int64) (uint32, syscall.Errno) {
-	ctx = detach(ctx)
-	n, err := f.writeAdmitted(ctx, data, off)
-	if err == errJournalRoom {
-		if testHookOutOfJournalRoom != nil {
-			testHookOutOfJournalRoom()
-		}
-		n, err = f.writeAdmitted(context.WithValue(ctx, noReserveKey{}, true), data, off)
-	}
-	return n, errToErrno(err)
-}
-
-// writeAdmitted waits for journal room for the write's records, holding nothing, then writes under the file's I/O lock.
-func (f *File) writeAdmitted(ctx context.Context, data []byte, off int64) (uint32, error) {
-	ctx, release := f.fs.admitOp(ctx, f.fs.writeRecordBounds(len(data))...)
+	ctx, release := f.fs.admitOp(detach(ctx), f.fs.writeRecordBounds(len(data))...)
 	defer release()
 	unlockIO, err := f.fs.lockFileIO(ctx, f.inodeNum, lock.LockModeExclusive)
 	if err != nil {
 		log.Printf("[ERROR] Write inode %d: %v", f.inodeNum, err)
-		return 0, err
+		return 0, errToErrno(err)
 	}
 	defer unlockIO()
-	return f.writeLocked(ctx, data, off)
+	return f.writeIOLocked(ctx, data, off)
 }
 
 // writeIOLocked is Write for a caller that holds the file's I/O lock.
 func (f *File) writeIOLocked(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
-	n, err := f.writeLocked(ctx, data, off)
-	return n, errToErrno(err)
-}
-
-func (f *File) writeLocked(ctx context.Context, data []byte, off int64) (uint32, error) {
 	if errno := f.checkMapQuota(ctx, uint64(off), uint64(off)+uint64(len(data))); errno != 0 {
 		return 0, errno
 	}
@@ -2455,10 +2444,17 @@ func (f *File) writeLocked(ctx context.Context, data []byte, off int64) (uint32,
 			conflictBackoff(attempt)
 			continue
 		}
-		if err != nil {
-			return 0, err
+		if err == errJournalRoom && !noReserve(ctx) {
+			if testHookOutOfJournalRoom != nil {
+				testHookOutOfJournalRoom()
+			}
+			ctx = context.WithValue(ctx, noReserveKey{}, true)
+			continue
 		}
-		return uint32(bytesWritten), nil
+		if err != nil {
+			return 0, errToErrno(err)
+		}
+		return uint32(bytesWritten), 0
 	}
 
 	log.Printf("[ERROR] Write inode %d: concurrent modification detected after %d retries",
@@ -2613,8 +2609,11 @@ var testHookBeforeInodeCommit func() error
 var testHookBeforeFreeingUnused func()
 
 // testHookOutOfJournalRoom, when set by a test, runs when a write that ran out of journal room is about to be written
-// again without the reserve.
+// again without the reserve, still holding the file's I/O lock.
 var testHookOutOfJournalRoom func()
+
+// testHookBitmapBlock, when set by a test, runs after a write that uses the reserve took a block from the bitmap.
+var testHookBitmapBlock func()
 
 // mapReadyBlockLocked lets a write keep the inode lock when the reserve has a block and the tree needs none.
 func (f *File) mapReadyBlockLocked(ctx context.Context, ino *inode.Inode, blockNum uint64, lockHeld bool) (*extent.Extent, bool) {
@@ -2809,7 +2808,7 @@ func (f *File) writeInternal(ctx context.Context, data []byte, offset uint64) (i
 				return err
 			}
 			var err error
-			if seq, err = f.fs.commit(ctx, txn); err != nil {
+			if seq, err = f.fs.commitSparingLast(ctx, txn); err != nil {
 				f.fs.journal.Abort(txn)
 			}
 			return err
@@ -3034,6 +3033,8 @@ func (f *File) writeInternal(ctx context.Context, data []byte, offset uint64) (i
 				}
 				if reserved {
 					reserveOut = append(reserveOut, newExt.PhysicalBlock)
+				} else if testHookBitmapBlock != nil {
+					testHookBitmapBlock()
 				}
 				lockHeld = true
 				releaseReservations = append(releaseReservations, releaseTree)
@@ -3383,9 +3384,8 @@ func (f *File) writeInternal(ctx context.Context, data []byte, offset uint64) (i
 
 		// === COMMIT POINT: After this, operation is guaranteed recoverable ===
 		var commitErr error
-		logged := reserveOut
-		if len(logged) > 0 {
-			commitErr = f.fs.reserve.Logged(logged, func() error {
+		if len(reserveOut) > 0 {
+			commitErr = f.fs.reserve.Logged(reserveOut, func() error {
 				var err error
 				intentSeq, err = f.fs.commit(ctx, txn)
 				return err
@@ -3393,9 +3393,6 @@ func (f *File) writeInternal(ctx context.Context, data []byte, offset uint64) (i
 			reserveOut = nil
 		} else {
 			intentSeq, commitErr = f.fs.commit(ctx, txn)
-		}
-		if errors.Is(commitErr, journal.ErrJournalFull) && !noReserve(ctx) {
-			return 0, outOfRoom(logged)
 		}
 		if commitErr != nil {
 			logging.Debugf("Write inode %d: journal commit failed: %v", f.inodeNum, commitErr)

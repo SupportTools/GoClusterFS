@@ -1403,6 +1403,13 @@ scenarios:
     environments:
       go: internal/journal/admit_test.go::TestQuotaFlushFindsRoomInAFullRing
 
+  - id: journal-commit-sparing-last
+    name: Records committed sparing the last room leave the largest room
+    description: An admission of a large and two small rooms takes two records sparing the last room into the small rooms, then refuses a third in a full ring while the large room still takes the last record; a record that fits only the largest room does not take it while a smaller room is left
+    priority: go_only
+    environments:
+      go: internal/journal/admit_test.go::TestCommitSparingLastKeepsTheLargestRoom
+
   - id: symlink-refused-journal-room
     name: Refused symlinks give back their journal room
     description: Symlinks the quota refuses with EDQUOT, more than the journal has sectors, all return without waiting for room
@@ -1419,7 +1426,7 @@ scenarios:
 
   - id: write-out-of-journal-room-writes-again
     name: A write that runs out of journal room runs again without the reserve
-    description: At 8 KB blocks a 1 MB write over a sparse clone uses up its room while the journal is full; it takes back what it had not saved, waits for room and runs again from the bitmap within its 3 records, and the file holds the data with no leaked block or wrong refcount, also when the reserve runs dry and the main record finds no room
+    description: At 8 KB blocks a 1 MB write over a sparse clone runs out of room for its reserve records while the journal stays full; it takes back what it had not saved and runs again from the bitmap under the same I/O lock, committing only its main record into the room the earlier records left, and the file holds the data with no leaked block or wrong refcount, also when a round held a bitmap block before a block from a refilled reserve
     priority: go_only
     environments:
       go: internal/goclusterfs/journal_room_test.go::TestWriteOutOfJournalRoomWritesAgainWithoutReserve
