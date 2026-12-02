@@ -1405,10 +1405,17 @@ scenarios:
 
   - id: journal-commit-sparing-last
     name: Records committed sparing the last room leave the largest room
-    description: An admission of a large and two small rooms takes two records sparing the last room into the small rooms, then refuses a third in a full ring while the large room still takes the last record; a record that fits only the largest room does not take it while a smaller room is left
+    description: An admission of a large and two small rooms takes two records sparing the last room into the small rooms, then refuses a third in a full ring while the large room still takes the last record
     priority: go_only
     environments:
       go: internal/journal/admit_test.go::TestCommitSparingLastKeepsTheLargestRoom
+
+  - id: journal-commit-sparing-last-only-fit
+    name: A record that fits only the largest room does not take it
+    description: With a large and a small room left, a record sparing the last room that fits only the large one commits as an unadmitted record would, and in a full ring fails with both rooms still set aside
+    priority: go_only
+    environments:
+      go: internal/journal/admit_test.go::TestCommitSparingLastLeavesTheLargestRoomToo
 
   - id: symlink-refused-journal-room
     name: Refused symlinks give back their journal room
