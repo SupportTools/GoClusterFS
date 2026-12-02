@@ -57,11 +57,12 @@ func NewMultiNodeCluster(t *testing.T, nodeCount, sizeMB int) *MultiNodeCluster 
 	}
 
 	// Create mount instances (but don't mount yet), sharing one multicast port
-	ports := freeUDPPorts(t, nodeCount+1)
+	mcastPort := freeUDPPorts(t, 1)[0]
 	for i := 0; i < nodeCount; i++ {
 		cluster.Nodes[i] = NewMountedFSWithImage(t, imagePath)
+		cluster.Nodes[i].mcastPort = mcastPort
 		// The nodes share a file image, which has no reservations.
-		cluster.Nodes[i].portArgs = append(portArgs(t, ports[0], ports[i+1]), "-unsafe-allow-unfenced")
+		cluster.Nodes[i].unfenced = true
 	}
 
 	// Register cleanup
