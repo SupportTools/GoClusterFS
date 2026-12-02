@@ -6914,6 +6914,20 @@ scenarios:
     environments:
       vm: run-vm-tests.sh::test_fencing_session_relogin
 
+  - id: extent-tree-blocks-to-insert
+    name: An insert past one tree leaf needs a tree block only for a full leaf
+    description: In a tree of several leaves, an insert into a leaf with room needs no tree block and one into a full leaf needs one; under NoTreeAllocation the full leaf's insert fails with ErrTreeBlockNeeded and leaves the inode and the bitmap as they were
+    priority: go_only
+    environments:
+      go: internal/extent/tree_insert_need_test.go::TestTreeBlocksToInsertCountsOnlyFullLeaves
+
+  - id: write-fast-path-past-one-leaf
+    name: Appending to a file past one tree leaf stays on the fast path
+    description: At 8 KB blocks a file with 1100 extents gets a 64-block append that syncs the device a few times, not once or more per block
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/extent_fast_path_test.go::TestAppendPastOneTreeLeafSyncsAFewTimes
+
   - id: fencing-takeover-after-relogin
     name: A node that survived a relogin registers its key on the new session and revokes a stalled peer
     description: VM 1 mounts on a dm-multipath map while VM 2 holds the reservation; VM 1's session logs out and in under write load and VM 1 keeps writing; within a failure scan VM 1 registers its key on the new session, which LIO otherwise leaves only under the old one and from which it refuses preempts; VM 2 is paused with QEMU stop, VM 1 revokes and replays it, VM 2 resumes and stops, its queued write does not land, and fsck finds the volume clean
