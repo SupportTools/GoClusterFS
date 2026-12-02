@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A node that crashes while it renews its block reserve can leak a few reserved blocks. `goclusterfs-fsck -repair` reclaims them.
 - On an LIO target, a reservation key that no registry slot owns, as an iSCSI logout and login can leave, can keep its host writing after a peer revokes that host's newer key. The mount warns about such keys and `goclusterfs_fencing_stale_keys` counts them. Remove them with `goclusterfs-fsck -clear-reservations` once every node is stopped.
 - JOURNAL-ROOM PLACEHOLDER: fallocate, snapshots and clones still fail with `EIO` when the journal stays full. Numbers to follow from the stale-reads measurement.
+- SLOW-PATH PLACEHOLDER: once a file has more than 2,048 extents, each newly allocated block flushes the extent tree with a device sync. Numbers, and block-size advice for large files such as VM disk images, to follow from lock-review's measurement.
 - `ls -l` of a large directory is slow: each lookup reads two inodes from disk. In one test it took 0.14 s on 1,000 files and 14 s on 10,000.
 - Other nodes' changes can show up late: for `-attr-timeout` (default 1s) in `stat` and `ls`, and for about twice that in a file that stays open.
 - The inode count is set at format time and cannot change.
