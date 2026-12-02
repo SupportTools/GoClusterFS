@@ -1417,6 +1417,20 @@ scenarios:
     environments:
       go: internal/goclusterfs/journal_room_test.go::TestWriteWaitsForJournalRoom
 
+  - id: write-out-of-journal-room-writes-again
+    name: A write that runs out of journal room runs again without the reserve
+    description: At 8 KB blocks a 1 MB write over a sparse clone uses up its room while the journal is full; it takes back what it had not saved, waits for room and runs again from the bitmap within its 3 records, and the file holds the data with no leaked block or wrong refcount, also when the reserve runs dry and the main record finds no room
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/journal_room_test.go::TestWriteOutOfJournalRoomWritesAgainWithoutReserve
+
+  - id: fallocate-waits-for-journal-room
+    name: Fallocate waits for journal room
+    description: Fallocate past the end of a file into a journal full of open intents waits until they complete, then grows the file, instead of failing with EIO
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/journal_room_test.go::TestFallocateWaitsForJournalRoom
+
   - id: write-between-rounds-journal-head
     name: A write between allocation rounds does not hold the journal head
     description: While a write waits for another node's bitmap lock between rounds, the journal keeps taking records, because the earlier rounds' records have ended
