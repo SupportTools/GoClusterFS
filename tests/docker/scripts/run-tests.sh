@@ -150,7 +150,10 @@ restart_node() {
     down=$(stopped_nodes "$node")
     if [[ $down == *"on its own"* ]]; then
         log "ERROR: $down"
-        save_node_evidence "before-restart-$node-$(date +%H%M%S)"
+        if [[ $SAVED_DOWN != *"$down"* ]]; then
+            save_node_evidence "before-restart-$node-$(date +%H%M%S)"
+            SAVED_DOWN=$down
+        fi
     fi
     log "Restarting node: $node"
     docker restart "$node"
@@ -347,13 +350,21 @@ run_test() {
     log "Running test: $test_name"
     log "=========================================="
 
-    local label down passed=false line
+    local label down passed=false line node
     label=$(printf '%02d-%s' $((test_passed + test_failed + 1)) "$(tr 'A-Z ' 'a-z-' <<< "$test_name" | tr -cd 'a-z0-9-')")
     down=$(stopped_nodes)
     if [[ -n $down ]]; then
-        log "ERROR: not running $test_name, a node container is not running:"
+        log "ERROR: a node container is not running before $test_name, so it is restarted:"
         while read -r line; do log "  $line"; done <<< "$down"
-        if [[ $down != "$SAVED_DOWN" ]]; then
+        while read -r node _; do
+            restart_node "$node" < /dev/null && wait_node_healthy "$node" 60 < /dev/null || true
+        done <<< "$down"
+        down=$(stopped_nodes)
+    fi
+    if [[ -n $down ]]; then
+        log "ERROR: not running $test_name, a node container did not come back:"
+        while read -r line; do log "  $line"; done <<< "$down"
+        if [[ $SAVED_DOWN != *"$down"* ]]; then
             save_node_evidence "$label"
             SAVED_DOWN=$down
         fi
