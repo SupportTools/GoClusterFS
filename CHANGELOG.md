@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-rc1] - 2026-12-01
+
 ### Upgrade notes
 
 - The on-disk format is now version 3. Mount refuses version 1 and 2 devices, and version 3 devices formatted before reads and writes took file I/O locks (2026-11-17). Version 1 kept one journal for all nodes. Version 2 had room for 4096 inodes, and on devices over 128 GB its refcounts overwrote the snapshot registry and then data blocks. Copy the data off with the build that formatted the device, reformat with `-format`, and copy it back.
@@ -22,6 +24,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Devices must be at least 329 MB: the layout reserves 256 MB for 64 node journals of 4 MB and 64 MB for lock records, and the quota table and root directory take the first data blocks. A 327 or 328 MB device used to pass the size check and then fail to format, or format with no room for files.
 - Earlier versions never stored the setuid, setgid and sticky bits, so existing files and directories have none. Before you mount with `-allow-other`, check the modes of existing files: until now only the mounting user could reach them, and a file with mode 0644 becomes readable by every user. See [Users Other Than Root](docs/DEPLOYMENT.md#users-other-than-root).
 - `-skip-recovery` now takes the slot number from the recovery error, as `-skip-recovery=N`, and discards a journal only when the mount takes slot N. A bare `-skip-recovery` is a usage error.
+
+### Known issues
+
+- `fcntl(2)` locks, OFD locks included, hold only on the node that takes them. Don't share an SQLite database between nodes. `flock(2)` holds on every node.
+- When several nodes keep asking for one flock, the node in the lowest registry slot gets it first, so a node in a higher slot can wait a long time. A node holds or waits for at most 254 flocks in each of the 16 flock lock records, and one more fails with `ENOLCK`.
+- `rename(2)` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` fails with `EINVAL`.
+- Small-file packing (SFB) is disabled, so every file with data takes at least one whole block. For many small files, format with `-block-size 8192`; a volume keeps its block size. See [Block Size](docs/OPERATIONS.md#block-size).
+- A node that crashes while it renews its block reserve can leak a few reserved blocks. `goclusterfs-fsck -repair` reclaims them.
+- On an LIO target, a reservation key that no registry slot owns, as an iSCSI logout and login can leave, can keep its host writing after a peer revokes that host's newer key. The mount warns about such keys and `goclusterfs_fencing_stale_keys` counts them. Remove them with `goclusterfs-fsck -clear-reservations` once every node is stopped.
+- JOURNAL-ROOM PLACEHOLDER: fallocate, snapshots and clones still fail with `EIO` when the journal stays full. Numbers to follow from the stale-reads measurement.
+- `ls -l` of a large directory is slow: each lookup reads two inodes from disk. In one test it took 0.14 s on 1,000 files and 14 s on 10,000.
+- Other nodes' changes can show up late: for `-attr-timeout` (default 1s) in `stat` and `ls`, and for about twice that in a file that stays open.
+- The inode count is set at format time and cannot change.
+- Snapshots and clones are experimental.
+- `goclusterfs-fsck -repair` fixes only a few kinds of damage and reports the rest. See [Filesystem Check](README.md#filesystem-check).
+- Several nodes need storage fencing: a node refuses to mount an unfenced volume while another node has it mounted.
 
 ### Added
 
