@@ -71,6 +71,10 @@ const (
 	// DefaultTimeout is the default lock acquisition timeout.
 	DefaultTimeout = 30 * time.Second
 
+	// FileIOTimeout is DefaultTimeout for a file I/O lock, whose holder keeps it
+	// for a whole read or write request.
+	FileIOTimeout = 5 * time.Minute
+
 	// RetryBaseDelay is the initial retry delay.
 	RetryBaseDelay = 10 * time.Millisecond
 
@@ -290,6 +294,8 @@ type timings struct {
 	renewAfter time.Duration
 	// acquireTimeout is how long Acquire waits at most.
 	acquireTimeout time.Duration
+	// fileIOTimeout is acquireTimeout for a file I/O lock.
+	fileIOTimeout time.Duration
 	// tornExpiry is how long a slot must keep failing its checksum before other
 	// nodes ignore it. A live node rewrites its slot within renewAfter.
 	tornExpiry time.Duration
@@ -312,6 +318,7 @@ func defaultTimings() timings {
 		minTurn:        YieldGap,
 		renewAfter:     StaleThreshold / 3,
 		acquireTimeout: DefaultTimeout,
+		fileIOTimeout:  FileIOTimeout,
 		tornExpiry:     StaleThreshold,
 		longHold:       time.Minute,
 		releaseRetry:   time.Second,
@@ -519,9 +526,10 @@ func (m *Manager) LogStats() {
 
 // Acquire attempts to acquire a lock with the given parameters. It blocks until
 // the lock is acquired, the context ends, a live holder keeps it for
-// DefaultTimeout, or the journal replay of a failed holder fails. A goroutine
-// that already holds a lock also gives up after DefaultTimeout of waiting for a
-// failed holder, since that holder's replay may need the lock it holds.
+// DefaultTimeout (FileIOTimeout for a file I/O lock), or the journal replay of
+// a failed holder fails. A goroutine that already holds a lock also gives up
+// after DefaultTimeout of waiting for a failed holder, since that holder's
+// replay may need the lock it holds.
 //
 // Same-node reference counting: When multiple goroutines from the same node
 // need the same lock, the first goroutine acquires the distributed lock and
@@ -599,6 +607,10 @@ func (m *Manager) acquire(ctx context.Context, gid uint64, lockType LockType, re
 	}()
 	var liveWait time.Duration
 	var lastFailingLog time.Time
+	limit, nextLiveLog := m.timing.acquireTimeout, m.timing.acquireTimeout
+	if lockType == LockTypeFileIO {
+		limit = m.timing.fileIOTimeout
+	}
 
 	// Retry loop with exponential backoff
 	delay := RetryBaseDelay
@@ -651,15 +663,21 @@ func (m *Manager) acquire(ctx context.Context, gid uint64, lockType LockType, re
 		}
 
 		// Check context cancellation, but allow at least 3 retries. A wait gives
-		// up after acquireTimeout of waiting for live holders, or for failing ones
-		// while this goroutine holds other locks; a replay's wait never does.
-		if retryCount >= 3 && (ctx.Err() != nil || !replay && liveWait > m.timing.acquireTimeout) {
+		// up after limit of waiting for live holders, or for failing ones while
+		// this goroutine holds other locks; a replay's wait never does. A file I/O
+		// wait holds no other lock, so its longer limit only bounds a leaked hold.
+		if retryCount >= 3 && (ctx.Err() != nil || !replay && liveWait > limit) {
 			if failingWhileNested {
 				return m.giveUp(ErrReplayBlocked, lockType, resourceID, mode, startTime, fmt.Sprintf(
 					"this goroutine holds other locks, and record %d is held by node %x (slot %d), which is failing or being recovered and whose replay may need one of them",
 					recordID, by.occupant[:8], by.slot))
 			}
 			return m.giveUp(ErrLockTimeout, lockType, resourceID, mode, startTime, fmt.Sprintf("record %d %s", recordID, m.describeHolder(recordID)))
+		}
+		if limit > m.timing.acquireTimeout && liveWait >= nextLiveLog {
+			nextLiveLog += m.timing.acquireTimeout
+			log.Printf("[WARN] lock: type=%d res=%d mode=%d has waited %v for live holders and gives up after %v: record %d %s",
+				lockType, resourceID, mode, liveWait.Round(time.Millisecond), limit, recordID, m.describeHolder(recordID))
 		}
 
 		// Add jitter to prevent thundering herd

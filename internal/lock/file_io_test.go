@@ -1,7 +1,12 @@
 package lock
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"log"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -148,4 +153,51 @@ func TestHeldSinceMovesOnlyWhenAnotherNodeCouldHaveWritten(t *testing.T) {
 		t.Errorf("HeldSince stayed at %v after node B held the record exclusive", after)
 	}
 	release(t, a, LockTypeFileIO, 7)
+}
+
+// A file I/O wait outlasts acquireTimeout, since a holder keeps the lock for a
+// whole request, and ends when the holder releases.
+func TestFileIOWaitOutlastsAcquireTimeout(t *testing.T) {
+	dev, cleanup := createTestDevice(t, 1<<20)
+	defer cleanup()
+	holder := newTestNode(dev, 0, 1<<20, 1)
+	waiter := newTestNode(dev, 0, 1<<20, 2)
+	timeout := shortenAcquireTimeout(100*time.Millisecond, holder, waiter)
+	requireAcquired(t, holder, LockTypeFileIO, 7, LockModeExclusive)
+
+	result := acquireInBackground(waiter, LockTypeFileIO, 7)
+	select {
+	case err := <-result:
+		t.Fatalf("Acquire returned %v while the holder kept the lock", err)
+	case <-time.After(5 * timeout):
+	}
+	release(t, holder, LockTypeFileIO, 7)
+	requireResult(t, result, nil)
+}
+
+// A file I/O wait still ends at fileIOTimeout and names the holder while it waits.
+func TestFileIOWaitGivesUpAtItsOwnLimit(t *testing.T) {
+	dev, cleanup := createTestDevice(t, 1<<20)
+	defer cleanup()
+	holder := newTestNode(dev, 0, 1<<20, 1)
+	waiter := newTestNode(dev, 0, 1<<20, 2)
+	const limit = 400 * time.Millisecond
+	setTimings(func(t *timings) { t.acquireTimeout, t.fileIOTimeout = 50*time.Millisecond, limit }, holder, waiter)
+	requireAcquired(t, holder, LockTypeFileIO, 7, LockModeExclusive)
+
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	start := time.Now()
+	result := make(chan error, 1)
+	go func() {
+		result <- waiter.Acquire(context.WithoutCancel(context.Background()), LockTypeFileIO, 7, LockModeExclusive)
+	}()
+	requireResult(t, result, ErrLockTimeout)
+	if waited := time.Since(start); waited < limit {
+		t.Fatalf("Acquire gave up after %v, before fileIOTimeout %v", waited, limit)
+	}
+	if got := logs.String(); !strings.Contains(got, "has waited") || !strings.Contains(got, "slot 1 node") {
+		t.Fatalf("the wait did not log the holder:\n%s", got)
+	}
 }
