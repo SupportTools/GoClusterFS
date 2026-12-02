@@ -1403,6 +1403,20 @@ scenarios:
     environments:
       go: internal/journal/admit_test.go::TestQuotaFlushFindsRoomInAFullRing
 
+  - id: journal-commit-sparing-last
+    name: Records committed sparing the last room leave the largest room
+    description: An admission of a large and two small rooms takes two records sparing the last room into the small rooms, then refuses a third in a full ring while the large room still takes the last record
+    priority: go_only
+    environments:
+      go: internal/journal/admit_test.go::TestCommitSparingLastKeepsTheLargestRoom
+
+  - id: journal-commit-sparing-last-only-fit
+    name: A record that fits only the largest room does not take it
+    description: With a large and a small room left, a record sparing the last room that fits only the large one commits as an unadmitted record would, and in a full ring fails with both rooms still set aside
+    priority: go_only
+    environments:
+      go: internal/journal/admit_test.go::TestCommitSparingLastLeavesTheLargestRoomToo
+
   - id: symlink-refused-journal-room
     name: Refused symlinks give back their journal room
     description: Symlinks the quota refuses with EDQUOT, more than the journal has sectors, all return without waiting for room
@@ -1416,6 +1430,20 @@ scenarios:
     priority: go_only
     environments:
       go: internal/goclusterfs/journal_room_test.go::TestWriteWaitsForJournalRoom
+
+  - id: write-out-of-journal-room-writes-again
+    name: A write that runs out of journal room runs again without the reserve
+    description: At 8 KB blocks a 1 MB write over a sparse clone runs out of room for its reserve records while the journal stays full; it takes back what it had not saved and runs again from the bitmap under the same I/O lock, committing only its main record into the room the earlier records left, and the file holds the data with no leaked block or wrong refcount, also when a round held a bitmap block before a reserve block another write gave back; the journal fills just before the record under test, with reserve renewals off so the head cannot move
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/journal_room_test.go::TestWriteOutOfJournalRoomWritesAgainWithoutReserve
+
+  - id: fallocate-waits-for-journal-room
+    name: Fallocate waits for journal room
+    description: Fallocate past the end of a file into a journal full of open intents waits until they complete, then grows the file, instead of failing with EIO
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/journal_room_test.go::TestFallocateWaitsForJournalRoom
 
   - id: write-between-rounds-journal-head
     name: A write between allocation rounds does not hold the journal head
@@ -6914,6 +6942,20 @@ scenarios:
     environments:
       vm: run-vm-tests.sh::test_fencing_session_relogin
 
+  - id: extent-tree-blocks-to-insert
+    name: An insert past one tree leaf needs a tree block only for a full leaf
+    description: In a tree of several leaves, an insert into a leaf with room needs no tree block and one into a full leaf needs one; under NoTreeAllocation the full leaf's insert fails with ErrTreeBlockNeeded and leaves the inode and the bitmap as they were
+    priority: go_only
+    environments:
+      go: internal/extent/tree_insert_need_test.go::TestTreeBlocksToInsertCountsOnlyFullLeaves
+
+  - id: write-fast-path-past-one-leaf
+    name: Appending to a file past one tree leaf stays on the fast path
+    description: At 8 KB blocks a file with 1100 extents gets a 64-block append that syncs the device a few times, not once or more per block
+    priority: go_only
+    environments:
+      go: internal/goclusterfs/extent_fast_path_test.go::TestAppendPastOneTreeLeafSyncsAFewTimes
+
   - id: fencing-takeover-after-relogin
     name: A node that survived a relogin registers its key on the new session and revokes a stalled peer
     description: VM 1 mounts on a dm-multipath map while VM 2 holds the reservation; VM 1's session logs out and in under write load and VM 1 keeps writing; within a failure scan VM 1 registers its key on the new session, which LIO otherwise leaves only under the old one and from which it refuses preempts; VM 2 is paused with QEMU stop, VM 1 revokes and replays it, VM 2 resumes and stops, its queued write does not land, and fsck finds the volume clean
@@ -7703,6 +7745,20 @@ scenarios:
     priority: go_only
     environments:
       go: internal/lock/file_io_test.go::TestHeldSinceMovesOnlyWhenAnotherNodeCouldHaveWritten
+
+  - id: lock-file-io-wait-outlasts-acquire-timeout
+    name: A file I/O wait outlasts the acquire timeout
+    description: A node waits for a file I/O lock another node keeps for five times the acquire timeout and gets it without an error once the holder releases, since a holder keeps the lock for a whole request
+    priority: go_only
+    environments:
+      go: internal/lock/file_io_test.go::TestFileIOWaitOutlastsAcquireTimeout
+
+  - id: lock-file-io-wait-gives-up-at-its-limit
+    name: A file I/O wait gives up at its own limit and names the holder
+    description: A file I/O wait on a holder that never releases fails with ErrLockTimeout no sooner than the file I/O timeout, and logs the holder each acquire timeout while it waits
+    priority: go_only
+    environments:
+      go: internal/lock/file_io_test.go::TestFileIOWaitGivesUpAtItsOwnLimit
 
   - id: register-refuses-other-lock-layout
     name: Register refuses to join while a live node has another lock layout
