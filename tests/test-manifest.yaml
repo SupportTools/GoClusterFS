@@ -1433,7 +1433,7 @@ scenarios:
 
   - id: write-out-of-journal-room-writes-again
     name: A write that runs out of journal room runs again without the reserve
-    description: At 8 KB blocks a 1 MB write over a sparse clone runs out of room for its reserve records while the journal stays full; it takes back what it had not saved and runs again from the bitmap under the same I/O lock, committing only its main record into the room the earlier records left, and the file holds the data with no leaked block or wrong refcount, also when a round held a bitmap block before a block from a refilled reserve
+    description: At 8 KB blocks a 1 MB write over a sparse clone runs out of room for its reserve records while the journal stays full; it takes back what it had not saved and runs again from the bitmap under the same I/O lock, committing only its main record into the room the earlier records left, and the file holds the data with no leaked block or wrong refcount, also when a round held a bitmap block before a reserve block another write gave back; the journal fills just before the record under test, with reserve renewals off so the head cannot move
     priority: go_only
     environments:
       go: internal/goclusterfs/journal_room_test.go::TestWriteOutOfJournalRoomWritesAgainWithoutReserve

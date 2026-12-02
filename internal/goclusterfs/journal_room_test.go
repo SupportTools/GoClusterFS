@@ -164,60 +164,36 @@ func sparseClone(t *testing.T) (*FS, *reserve.Manager, *File, []byte) {
 func TestWriteOutOfJournalRoomWritesAgainWithoutReserve(t *testing.T) {
 	for _, c := range []struct {
 		name    string
-		reserve int // blocks the reserve holds when the journal fills; 0 keeps them all
+		reserve int // blocks the reserve holds when the write starts; 0 keeps them all
 	}{{"reserve covers the write", 0}, {"reserve runs dry", 4}} {
 		t.Run(c.name, func(t *testing.T) {
 			fsys, res, clone, base := sparseClone(t)
 			ctx := context.Background()
 			data := pattern(9, 1<<20)
 
-			var before uint64
-			retried := false
-			testHookOutOfJournalRoom = func() {
-				retried = true
-				before = fsys.journal.Stats().CommitCount
-			}
-			var drained, open []uint64
-			var refilled uint64
-			tookBitmapBlock := false
-			// Once the write takes a block from the bitmap, the reserve refills as if another write had freed journal
-			// room, so the write's next block in the round comes from the reserve; then the journal fills again.
-			testHookBitmapBlock = func() {
-				if c.reserve == 0 || tookBitmapBlock {
-					return
+			// Renewing the reserve's oldest batch moves the journal head and frees room at a time the test cannot
+			// choose. Renew it now, then stop the journal from asking for renewals.
+			res.Refresh(ctx)
+			fsys.journal.SetCheckpointHook(func() {})
+			var open []uint64
+			fill := func() {
+				open = append(open, fillJournal(t, fsys.journal)...)
+				if c.reserve > 0 {
+					// A refill may use the room left for records that let the head move; with that full too, the
+					// reserve gives the write only the blocks it holds.
+					open = append(open, fillMovingHeadRoom(t, fsys.journal)...)
 				}
-				tookBitmapBlock = true
+			}
+			completeOpen := func() {
 				for _, seq := range open {
 					if err := fsys.journal.CompleteIntent(seq); err != nil {
 						t.Error(err)
 					}
 				}
-				done := make(chan bool)
-				go func() { // the write holds the inode lock, which comes after the bitmap lock a refill takes
-					b, ok := res.Take(context.Background())
-					refilled = b
-					done <- ok
-				}()
-				if !<-done {
-					t.Error("the reserve did not refill")
-				}
-				open = append(fillJournal(t, fsys.journal), fillMovingHeadRoom(t, fsys.journal)...)
+				open = nil
 			}
-			defer func() { testHookOutOfJournalRoom, testHookBitmapBlock = nil, nil }()
 
-			unlockIO, err := fsys.lockFileIO(ctx, clone.inodeNum, lock.LockModeExclusive)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wrote := make(chan syscall.Errno, 1)
-			go func() {
-				n, errno := clone.Write(ctx, nil, data, 0)
-				if errno == 0 && int(n) != len(data) {
-					t.Errorf("wrote %d bytes, want %d", n, len(data))
-				}
-				wrote <- errno
-			}()
-			time.Sleep(300 * time.Millisecond) // the write takes its room, then waits for the I/O lock
+			var drained []uint64
 			for c.reserve > 0 && res.Stats().Blocks > c.reserve {
 				b, ok := res.TakeReady()
 				if !ok {
@@ -228,22 +204,43 @@ func TestWriteOutOfJournalRoomWritesAgainWithoutReserve(t *testing.T) {
 			if n := res.Stats().Blocks; c.reserve == 0 && n < 128 {
 				t.Fatalf("the reserve holds %d blocks, fewer than the write takes", n)
 			}
-			open = fillJournal(t, fsys.journal)
-			if c.reserve > 0 {
-				// A refill may use the room left for records that let the head move; with that full too, the reserve
-				// gives the write only the blocks it holds now.
-				open = append(open, fillMovingHeadRoom(t, fsys.journal)...)
-			}
-			unlockIO()
 
-			// The journal stays full: the write finishes in the room it kept.
-			select {
-			case errno := <-wrote:
-				if errno != 0 {
-					t.Fatalf("write over a sparse clone as the journal filled: %v", errno)
+			// Each round of the write takes two reserve blocks and commits one record for them. The first two
+			// records go into the write's two small rooms; the journal fills just before the record that has none.
+			// When the reserve runs dry, it fills before the second record, so the refill after it fails and the
+			// write takes a bitmap block.
+			records, fillAt := 0, 3
+			if c.reserve > 0 {
+				fillAt = 2
+			}
+			testHookReserveUseRecord = func() {
+				if records++; records == fillAt {
+					fill()
 				}
-			case <-time.After(30 * time.Second):
-				t.Fatal("the write did not finish in 30s")
+			}
+			tookBitmapBlock := false
+			// Once the write takes a block from the bitmap, another write gives a reserve block back, so the write's
+			// next block in the round comes from the reserve.
+			testHookBitmapBlock = func() {
+				if c.reserve == 0 || tookBitmapBlock {
+					return
+				}
+				tookBitmapBlock = true
+				res.Untake(drained[0])
+				drained = drained[1:]
+			}
+			var before uint64
+			retried := false
+			testHookOutOfJournalRoom = func() {
+				retried = true
+				before = fsys.journal.Stats().CommitCount
+			}
+			defer func() {
+				testHookReserveUseRecord, testHookBitmapBlock, testHookOutOfJournalRoom = nil, nil, nil
+			}()
+
+			if n, errno := clone.Write(ctx, nil, data, 0); errno != 0 || int(n) != len(data) {
+				t.Fatalf("write over a sparse clone as the journal filled: n=%d errno=%v", n, errno)
 			}
 			if !retried {
 				t.Fatal("the write never ran out of journal room")
@@ -251,16 +248,13 @@ func TestWriteOutOfJournalRoomWritesAgainWithoutReserve(t *testing.T) {
 			if c.reserve > 0 && !tookBitmapBlock {
 				t.Fatal("the write never took a block from the bitmap")
 			}
+			// The journal stayed full: the rerun's main record went into the room the write kept.
 			if n := fsys.journal.Stats().CommitCount - before; n != 1 {
 				t.Errorf("written again without the reserve, the write committed %d records, want only its main record", n)
 			}
-			for _, seq := range open {
-				if err := fsys.journal.CompleteIntent(seq); err != nil {
-					t.Fatal(err)
-				}
-			}
+			completeOpen()
 			checkFile(t, clone, overwritten(base, 0, data))
-			res.Untake(append(drained, refilled)...)
+			res.Untake(drained...)
 			res.ReturnAll(ctx)
 			if r := runFsck(t, fsys, fsck.DefaultOptions()); len(r.Problems) > 0 {
 				t.Fatalf("fsck after the write was written again:%s", problemList(r))
