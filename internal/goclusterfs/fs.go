@@ -2615,6 +2615,9 @@ var testHookOutOfJournalRoom func()
 // testHookBitmapBlock, when set by a test, runs after a write that uses the reserve took a block from the bitmap.
 var testHookBitmapBlock func()
 
+// testHookReserveUseRecord, when set by a test, runs before a write commits a record for the reserve blocks it used.
+var testHookReserveUseRecord func()
+
 // mapReadyBlockLocked lets a write keep the inode lock when the reserve has a block and the tree needs none.
 func (f *File) mapReadyBlockLocked(ctx context.Context, ino *inode.Inode, blockNum uint64, lockHeld bool) (*extent.Extent, bool) {
 	if f.fs.reserve == nil || !lockHeld || noReserve(ctx) {
@@ -2807,6 +2810,9 @@ func (f *File) writeInternal(ctx context.Context, data []byte, offset uint64) (i
 			if err := txn.LogBlockUse(reserveOut); err != nil {
 				f.fs.journal.Abort(txn)
 				return err
+			}
+			if testHookReserveUseRecord != nil {
+				testHookReserveUseRecord()
 			}
 			var err error
 			if seq, err = f.fs.commitSparingLast(ctx, txn); err != nil {
