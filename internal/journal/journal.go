@@ -401,6 +401,24 @@ func (a *Admission) pick(need int64) int {
 	return best
 }
 
+// fitsBesideLargest reports whether need fits the room pick chooses with another room at least as large left. Must
+// hold j.mu.
+func (a *Admission) fitsBesideLargest(need int64) bool {
+	if len(a.rooms) < 2 {
+		return false
+	}
+	i := a.pick(need)
+	if a.rooms[i] < need {
+		return false
+	}
+	for k, r := range a.rooms {
+		if k != i && r >= a.rooms[i] {
+			return true
+		}
+	}
+	return false
+}
+
 // take removes and returns the room pick chooses. Must hold j.mu.
 func (a *Admission) take(need int64) int64 {
 	i := a.pick(need)
@@ -478,6 +496,17 @@ func (j *Journal) freeLocked() int64 {
 // CommitAdmitted commits txn like Commit, into the room a set aside for one record; with none left, it commits as
 // Commit does.
 func (j *Journal) CommitAdmitted(a *Admission, txn *Transaction) (uint64, error) {
+	return j.commit(txn, nil, a, false)
+}
+
+// CommitSparingLast commits txn like CommitAdmitted into a room other than a's largest, and like Commit when no other
+// room fits, so the operation's last record keeps its room.
+func (j *Journal) CommitSparingLast(a *Admission, txn *Transaction) (uint64, error) {
+	j.mu.Lock()
+	if a != nil && !a.fitsBesideLargest(int64(sectorAligned(txn.TotalLength()))+int64(endRoom)) {
+		a = nil
+	}
+	j.mu.Unlock()
 	return j.commit(txn, nil, a, false)
 }
 
