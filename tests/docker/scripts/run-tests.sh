@@ -47,11 +47,46 @@ mkdir -p "$RESULTS_DIR"
 # Test Utilities
 # =============================================================================
 
-# Execute command on a node via docker exec
+# Execute command on a node via docker exec; on failure, say so if the node container stopped on its own
 exec_on_node() {
-    local node=$1
+    local node=$1 rc=0 down
     shift
-    docker exec "$node" "$@"
+    docker exec "$node" "$@" || rc=$?
+    if [[ $rc -ne 0 ]] && down=$(stopped_nodes "$node") && [[ $down == *"on its own"* ]]; then
+        log "ERROR: $down" >&2
+    fi
+    return "$rc"
+}
+
+# FinishedAt of each node's last stop by kill_node, so a stop on its own reads differently
+declare -A KILLED_AT=()
+
+# Prints one line for each node container (all by default) that is not running
+stopped_nodes() {
+    local node out running finished code oom how
+    for node in "${@:-${NODE_ARRAY[@]}}"; do
+        if ! out=$(docker inspect -f '{{.State.Running}}|{{.State.FinishedAt}}|{{.State.ExitCode}}|{{.State.OOMKilled}}' "$node" 2>&1); then
+            echo "$node is gone: $out"
+            continue
+        fi
+        IFS='|' read -r running finished code oom <<< "$out"
+        [[ $running == true ]] && continue
+        how="stopped on its own"
+        [[ ${KILLED_AT[$node]:-} == "$finished" ]] && how="is still down after kill_node"
+        echo "$node $how: exit code $code, OOMKilled $oom, finished $finished"
+    done
+    return 0
+}
+
+# Saves every node's state and full log under $RESULTS_DIR/nodes/$1, since the containers do not outlive the run
+save_node_evidence() {
+    local dir="$RESULTS_DIR/nodes/$1" node
+    mkdir -p "$dir"
+    for node in "${NODE_ARRAY[@]}"; do
+        docker inspect -f '{{json .State}}' "$node" > "$dir/$node.state.json" 2>&1 || true
+        docker logs -t "$node" > "$dir/$node.log" 2>&1 || true
+    done
+    log "Saved each node's state and log in $dir"
 }
 
 # Write file on a node
@@ -96,6 +131,7 @@ kill_node() {
         sleep 0.2
         waited=$((waited + 1))
     done
+    KILLED_AT[$node]=$(docker inspect -f '{{.State.FinishedAt}}' "$node" 2>/dev/null) || true
 }
 
 # Prints each node's log since $1; the CI log step runs after the containers are gone
@@ -108,9 +144,14 @@ dump_logs_since() {
     done
 }
 
-# Restart a node container
+# Restart a node container, first saving the evidence if it stopped on its own
 restart_node() {
-    local node=$1
+    local node=$1 down
+    down=$(stopped_nodes "$node")
+    if [[ $down == *"on its own"* ]]; then
+        log "ERROR: $down"
+        save_node_evidence "before-restart-$node-$(date +%H%M%S)"
+    fi
     log "Restarting node: $node"
     docker restart "$node"
 }
@@ -276,6 +317,7 @@ md5_portion() {
 # =============================================================================
 
 test_passed=0
+SAVED_DOWN=""
 test_failed=0
 
 # CI runs groups 1 to 3 as parallel jobs; the nightly workflow adds group 4, the
@@ -305,7 +347,31 @@ run_test() {
     log "Running test: $test_name"
     log "=========================================="
 
-    if $test_func; then
+    local label down passed=false line
+    label=$(printf '%02d-%s' $((test_passed + test_failed + 1)) "$(tr 'A-Z ' 'a-z-' <<< "$test_name" | tr -cd 'a-z0-9-')")
+    down=$(stopped_nodes)
+    if [[ -n $down ]]; then
+        log "ERROR: not running $test_name, a node container is not running:"
+        while read -r line; do log "  $line"; done <<< "$down"
+        if [[ $down != "$SAVED_DOWN" ]]; then
+            save_node_evidence "$label"
+            SAVED_DOWN=$down
+        fi
+    else
+        if $test_func; then passed=true; fi
+        down=$(stopped_nodes)
+        if [[ -n $down ]]; then
+            log "ERROR: a node container is not running after $test_name:"
+            while read -r line; do log "  $line"; done <<< "$down"
+            passed=false
+        fi
+        if [[ $passed == false ]]; then
+            save_node_evidence "$label"
+            SAVED_DOWN=$down
+        fi
+    fi
+
+    if [[ $passed == true ]]; then
         log "PASSED: $test_name"
         test_passed=$((test_passed + 1))
         echo "PASS: $test_name" >> "$RESULTS_DIR/results.txt"
