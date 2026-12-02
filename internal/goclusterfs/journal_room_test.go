@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/supporttools/GoClusterFS/internal/fsck"
 	"github.com/supporttools/GoClusterFS/internal/journal"
 	"github.com/supporttools/GoClusterFS/internal/lock"
+	"github.com/supporttools/GoClusterFS/internal/reserve"
 )
 
 // fillJournal commits records it leaves open until the journal refuses another, and returns them.
@@ -21,6 +23,27 @@ func fillJournal(t *testing.T, j *journal.Journal) []uint64 {
 			t.Fatal(err)
 		}
 		seq, err := j.Commit(txn)
+		if errors.Is(err, journal.ErrJournalFull) {
+			j.Abort(txn)
+			return open
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, seq)
+	}
+}
+
+// fillMovingHeadRoom is fillJournal for the room only records that let the head move may use.
+func fillMovingHeadRoom(t *testing.T, j *journal.Journal) []uint64 {
+	t.Helper()
+	var open []uint64
+	for n := uint64(1); ; n++ {
+		txn := j.Begin()
+		if err := txn.LogBlockUse([]uint64{n}); err != nil {
+			t.Fatal(err)
+		}
+		seq, err := j.CommitMovingHead(txn)
 		if errors.Is(err, journal.ErrJournalFull) {
 			j.Abort(txn)
 			return open
@@ -115,5 +138,135 @@ func TestWriteBetweenRoundsDoesNotHoldTheJournalHead(t *testing.T) {
 	nodeB.release(lock.LockTypeBlockBitmap, 0, "bitmap")
 	if errno := <-wrote; errno != 0 {
 		t.Fatalf("the write after the bitmap lock was freed: %v", errno)
+	}
+}
+
+// sparseClone formats an image of 8 KB blocks with a reserve, and clones a file of two-block runs and two-block holes,
+// so a 1 MB write over the clone saves the block map at every shared run. It returns the clone and its contents.
+func sparseClone(t *testing.T) (*FS, *reserve.Manager, *File, []byte) {
+	t.Helper()
+	const bs = 8 << 10
+	fsys, _, _, _ := journaledImage(t, newFormattedImageAt(t, 2<<30, bs))
+	res := withReserve(t, fsys, 1024, time.Hour)
+	golden := createFile(t, fsys, "golden")
+	for b := 0; b < 256; b += 4 {
+		writeAt(t, golden, pattern(byte(b), 2*bs), int64(b*bs))
+	}
+	setxattr(t, golden, "user.clone", "/clone")
+	return fsys, res, lookupFile(t, fsys, "clone"), readWhole(t, golden)
+}
+
+// A write over a sparse clone commits a record for its reserve blocks before every save of the block map, far more
+// records than it set room aside for. When the journal fills meanwhile, the write takes back what it had not saved and
+// is written again from the bitmap, within its room, instead of failing with EIO. With the reserve run dry, the last
+// rounds take bitmap blocks and the main record finds no room; the write frees those blocks before it runs again.
+func TestWriteOutOfJournalRoomWritesAgainWithoutReserve(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		reserve int // blocks the reserve holds when the journal fills; 0 keeps them all
+	}{{"reserve covers the write", 0}, {"reserve runs dry", 6}} {
+		t.Run(c.name, func(t *testing.T) {
+			fsys, res, clone, base := sparseClone(t)
+			ctx := context.Background()
+			data := pattern(9, 1<<20)
+
+			var open []uint64
+			var before uint64
+			retried := false
+			testHookOutOfJournalRoom = func() {
+				retried = true
+				for _, seq := range open {
+					if err := fsys.journal.CompleteIntent(seq); err != nil {
+						t.Error(err)
+					}
+				}
+				before = fsys.journal.Stats().CommitCount
+			}
+			defer func() { testHookOutOfJournalRoom = nil }()
+
+			unlockIO, err := fsys.lockFileIO(ctx, clone.inodeNum, lock.LockModeExclusive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrote := make(chan syscall.Errno, 1)
+			go func() {
+				n, errno := clone.Write(ctx, nil, data, 0)
+				if errno == 0 && int(n) != len(data) {
+					t.Errorf("wrote %d bytes, want %d", n, len(data))
+				}
+				wrote <- errno
+			}()
+			time.Sleep(300 * time.Millisecond) // the write takes its room, then waits for the I/O lock
+			var drained []uint64
+			for c.reserve > 0 && res.Stats().Blocks > c.reserve {
+				b, ok := res.TakeReady()
+				if !ok {
+					t.Fatal("the reserve ran out while draining it")
+				}
+				drained = append(drained, b)
+			}
+			if n := res.Stats().Blocks; c.reserve == 0 && n < 128 {
+				t.Fatalf("the reserve holds %d blocks, fewer than the write takes", n)
+			}
+			open = fillJournal(t, fsys.journal)
+			if c.reserve > 0 {
+				// A refill may use the room left for records that let the head move; with that full too, the reserve
+				// gives the write only the blocks it holds now.
+				open = append(open, fillMovingHeadRoom(t, fsys.journal)...)
+			}
+			unlockIO()
+
+			select {
+			case errno := <-wrote:
+				if errno != 0 {
+					t.Fatalf("write over a sparse clone as the journal filled: %v", errno)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("the write did not finish in 30s")
+			}
+			if !retried {
+				t.Fatal("the write never ran out of journal room")
+			}
+			if n := fsys.journal.Stats().CommitCount - before; n > 3 {
+				t.Errorf("written again without the reserve, the write committed %d records, more than the 3 it has room for", n)
+			}
+			checkFile(t, clone, overwritten(base, 0, data))
+			res.Untake(drained...)
+			res.ReturnAll(ctx)
+			if r := runFsck(t, fsys, fsck.DefaultOptions()); len(r.Problems) > 0 {
+				t.Fatalf("fsck after the write was written again:%s", problemList(r))
+			}
+		})
+	}
+}
+
+// Fallocate past the end of a file commits a record to grow it, so it takes its journal room on entry and waits there
+// for open intents to complete, instead of failing with EIO when the journal is full.
+func TestFallocateWaitsForJournalRoom(t *testing.T) {
+	fsys, _, _, _ := journaledFS(t)
+	f := createFile(t, fsys, "f")
+	open := fillJournal(t, fsys.journal)
+	done := make(chan syscall.Errno, 1)
+	go func() { done <- f.Allocate(context.Background(), nil, 0, 4<<20, 0) }()
+	select {
+	case errno := <-done:
+		t.Fatalf("fallocate into a journal full of open intents returned %v before any of them completed", errno)
+	case <-time.After(300 * time.Millisecond):
+	}
+	for _, seq := range open {
+		if err := fsys.journal.CompleteIntent(seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case errno := <-done:
+		if errno != 0 {
+			t.Fatalf("fallocate after the open intents completed: %v", errno)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fallocate still waits 10s after every open intent completed")
+	}
+	if ino, err := fsys.inodeTbl.Read(f.inodeNum); err != nil || ino.Size != 4<<20 {
+		t.Fatalf("size after fallocate: %v %v, want %d", ino, err, 4<<20)
 	}
 }
