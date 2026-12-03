@@ -19,7 +19,7 @@ func TestUnfencedVolumeRefusesASecondNode(t *testing.T) {
 	}
 
 	second := cluster.Node(1)
-	out, err := runToExit(t, second.BinaryPath, withoutOverride(cluster, second)...)
+	out, err := runToExit(t, second.BinaryPath, withoutOverride(t, cluster, second)...)
 	if err == nil || !strings.Contains(out, "has no storage fencing, and the node in slot 0") || !strings.Contains(out, "-unsafe-allow-unfenced") {
 		t.Fatalf("a second node without -unsafe-allow-unfenced: err %v; want a refusal naming slot 0 and the flag. Output:\n%s", err, out)
 	}
@@ -38,9 +38,14 @@ func TestUnfencedVolumeRefusesASecondNode(t *testing.T) {
 }
 
 // withoutOverride is node's mount command line without -unsafe-allow-unfenced.
-func withoutOverride(cluster *MultiNodeCluster, node *MountedFS) []string {
+func withoutOverride(t *testing.T, cluster *MultiNodeCluster, node *MountedFS) []string {
+	t.Helper()
+	ports, err := node.portArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
 	args := []string{"-device", cluster.ImagePath, "-mount", node.MountPoint}
-	return append(args, slices.DeleteFunc(slices.Clone(node.portArgs), func(a string) bool { return a == "-unsafe-allow-unfenced" })...)
+	return append(args, slices.DeleteFunc(ports, func(a string) bool { return a == "-unsafe-allow-unfenced" })...)
 }
 
 // A crashed node that mounts again on its host takes back its slot with the
@@ -71,7 +76,7 @@ func TestRefusedRemountLeavesTheCrashedJournalToAPeer(t *testing.T) {
 		t.Fatalf("kill: %v", err)
 	}
 
-	out, err := runToExit(t, node.BinaryPath, withoutOverride(cluster, node)...)
+	out, err := runToExit(t, node.BinaryPath, withoutOverride(t, cluster, node)...)
 	if err == nil || !strings.Contains(out, "has no storage fencing, and the node in slot 0") {
 		t.Fatalf("the crashed node's remount without -unsafe-allow-unfenced: err %v; want a refusal. Output:\n%s", err, out)
 	}

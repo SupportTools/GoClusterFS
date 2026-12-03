@@ -34,10 +34,11 @@ type MountedFS struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
-	// portArgs give the node its own broadcast and API ports, and cluster nodes the unfenced override; ExtraArgs come after and win.
-	portArgs []string
-	tail     *logTail
-	watchdog *watchdog
+	// mcastPort is the cluster's shared multicast port; unfenced adds the override cluster nodes need.
+	mcastPort int
+	unfenced  bool
+	tail      *logTail
+	watchdog  *watchdog
 }
 
 // freeUDPPorts returns n distinct UDP ports that were free on all interfaces.
@@ -59,15 +60,26 @@ func freeLoopbackAddr(t *testing.T) string {
 	return addr
 }
 
-// portArgs sets the node's ports. Nodes of one cluster share the multicast
-// port, every node needs its own unicast port, and a mount fails when it
-// cannot bind them. The API gets a free port instead of the default 8080.
-func portArgs(t *testing.T, mcastPort, unicastPort int) []string {
-	return []string{
-		"-mcast-port", strconv.Itoa(mcastPort),
-		"-unicast-port", strconv.Itoa(unicastPort),
-		"-api-addr", freeLoopbackAddr(t),
+// portArgs picks the node's unicast and API ports as its mount starts, since
+// another process can take a port picked earlier. ExtraArgs come after and win.
+func (m *MountedFS) portArgs() ([]string, error) {
+	unicast, err := testnet.UDPPorts(1)
+	if err != nil {
+		return nil, fmt.Errorf("find a free UDP port: %w", err)
 	}
+	api, err := testnet.LoopbackAddr()
+	if err != nil {
+		return nil, fmt.Errorf("find a free port: %w", err)
+	}
+	args := []string{
+		"-mcast-port", strconv.Itoa(m.mcastPort),
+		"-unicast-port", strconv.Itoa(unicast[0]),
+		"-api-addr", api,
+	}
+	if m.unfenced {
+		args = append(args, "-unsafe-allow-unfenced")
+	}
+	return args, nil
 }
 
 // findBinary locates the goclusterfs-mount binary.
@@ -135,7 +147,7 @@ func NewMountedFS(t *testing.T, sizeMB int) *MountedFS {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	ports := freeUDPPorts(t, 2)
+	mcastPort := freeUDPPorts(t, 1)[0]
 	mfs := &MountedFS{
 		ImagePath:  imagePath,
 		MountPoint: mountPoint,
@@ -143,7 +155,7 @@ func NewMountedFS(t *testing.T, sizeMB int) *MountedFS {
 		t:          t,
 		ctx:        ctx,
 		cancel:     cancel,
-		portArgs:   portArgs(t, ports[0], ports[1]),
+		mcastPort:  mcastPort,
 	}
 
 	// Register cleanup
@@ -172,7 +184,11 @@ func (m *MountedFS) Format() error {
 		"-mount", m.MountPoint,
 		"-format",
 	}
-	args = append(args, m.portArgs...)
+	ports, err := m.portArgs()
+	if err != nil {
+		return err
+	}
+	args = append(args, ports...)
 
 	cmd := exec.Command(m.BinaryPath, withTestBlockSize(args)...)
 
@@ -247,7 +263,11 @@ func (m *MountedFS) Mount(debug bool) error {
 	if debug {
 		args = append(args, "-debug")
 	}
-	args = append(args, m.portArgs...)
+	ports, err := m.portArgs()
+	if err != nil {
+		return err
+	}
+	args = append(args, ports...)
 	args = append(args, m.ExtraArgs...)
 
 	// Create a fresh context for this mount operation
@@ -284,7 +304,11 @@ func (m *MountedFS) FormatAndMount(debug bool) error {
 	if debug {
 		args = append(args, "-debug")
 	}
-	args = append(args, m.portArgs...)
+	ports, err := m.portArgs()
+	if err != nil {
+		return err
+	}
+	args = append(args, ports...)
 	args = append(args, m.ExtraArgs...)
 
 	m.MountCmd = m.mountCommand(args)
@@ -541,7 +565,7 @@ func NewMountedFSWithImage(t *testing.T, imagePath string) *MountedFS {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	ports := freeUDPPorts(t, 2)
+	mcastPort := freeUDPPorts(t, 1)[0]
 	mfs := &MountedFS{
 		ImagePath:  imagePath,
 		MountPoint: mountPoint,
@@ -549,7 +573,7 @@ func NewMountedFSWithImage(t *testing.T, imagePath string) *MountedFS {
 		t:          t,
 		ctx:        ctx,
 		cancel:     cancel,
-		portArgs:   portArgs(t, ports[0], ports[1]),
+		mcastPort:  mcastPort,
 	}
 
 	// Register cleanup - only removes mount point, NOT the shared image
@@ -620,7 +644,11 @@ func (m *MountedFS) FormatAndMountWithSFB(debug bool) error {
 	if debug {
 		args = append(args, "-debug")
 	}
-	args = append(args, m.portArgs...)
+	ports, err := m.portArgs()
+	if err != nil {
+		return err
+	}
+	args = append(args, ports...)
 
 	m.MountCmd = m.mountCommand(args)
 	m.MountCmd.Stdout = m.output()
@@ -652,7 +680,11 @@ func (m *MountedFS) MountWithSFB(debug bool) error {
 	if debug {
 		args = append(args, "-debug")
 	}
-	args = append(args, m.portArgs...)
+	ports, err := m.portArgs()
+	if err != nil {
+		return err
+	}
+	args = append(args, ports...)
 
 	// Create a fresh context for this mount operation
 	m.ctx, m.cancel = context.WithCancel(context.Background())
