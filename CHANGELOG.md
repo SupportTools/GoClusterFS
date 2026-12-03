@@ -41,7 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Snapshots and clones are experimental.
 - `goclusterfs-fsck -repair` fixes only a few kinds of damage and reports the rest. See [Filesystem Check](README.md#filesystem-check).
 - Several nodes need storage fencing: a node refuses to mount an unfenced volume while another node has it mounted.
-- If the storage stops completing I/O for more than 15 seconds, as during a storage controller failover, every node stops its mount: a node that goes that long without a heartbeat cannot rule out that a peer has taken it over. Mount again once the storage answers.
+- If the storage stops completing I/O for more than 15 seconds, as during a storage controller failover, every node stops its mount: a node that goes that long without a heartbeat cannot rule out that a peer has taken it over. If I/O fails with errors instead, as under dm-multipath without queue_if_no_path, a node stops after 5 seconds. Mount again once the storage answers.
 
 ### Added
 
