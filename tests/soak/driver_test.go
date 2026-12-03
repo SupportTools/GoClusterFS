@@ -97,6 +97,57 @@ func TestCutShortWriteResolvedBeforeAcceptsOnlyTheOldData(t *testing.T) {
 	}
 }
 
+// A node can mount again while a peer still replays its earlier mount's journal, and an unlink that journal holds
+// takes effect only when the replay ends. Resolved before then, it would pass as never done.
+func TestCutShortUnlinkResolvesAfterAPeersReplay(t *testing.T) {
+	root := t.TempDir()
+	d := &driver{cfg: config{window: time.Minute, opTimeout: time.Minute}, model: newModel(), running: map[*Op]*File{},
+		pending: map[int][]*uncertain{}, logw: io.Discard, ctx: context.Background()}
+	d.model.apply(&Op{Kind: "create", Path: "/l2-c1"})
+	if err := os.WriteFile(filepath.Join(root, "l2-c1"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	header := "SLOT  STATE                               HOST   NODE      LEASE    JOURNAL"
+	rejoined := "3     active                              node1  d737c1cb  live     clean"
+	replaying := "0     dead, being taken over by 4a3b2c1d  node1  56599e38  held     dirty"
+	polls := 0
+	d.slots = func() ([]string, error) {
+		polls++
+		if polls == 1 {
+			return []string{header, replaying, rejoined}, nil
+		}
+		if err := os.Remove(filepath.Join(root, "l2-c1")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return []string{header, rejoined}, nil
+	}
+	n := &node{id: 1, agent: localAgent(t, root)}
+	d.pending[n.id] = []*uncertain{{op: &Op{Kind: "unlink", Path: "/l2-c1"}, done: make(chan struct{})}}
+	if err := d.resolvePending(n); err != nil {
+		t.Fatal(err)
+	}
+	if d.model.exists("/l2-c1") {
+		t.Error("the model keeps /l2-c1, though the replay that removed it ended before the resolve")
+	}
+}
+
+func TestSlotsUnderRecoveryAreDeadOrBeingTakenOver(t *testing.T) {
+	lines := []string{
+		"SLOT  STATE                                 HOST   NODE      LEASE  JOURNAL",
+		"0     dead                                  node1  56599e38  held   dirty",
+		"1     active, being taken over by 4a3b2c1d  node2  7c3ced80  held   dirty",
+		"2     active                                node3  9e50a163  live   clean",
+		"5     empty                                 -      -         -      dirty",
+		"",
+		"4 of 64 slots shown; the others are free, with a journal that is clean or was never used.",
+	}
+	got := slotsUnderRecovery(lines)
+	want := []string{"0 dead node1 56599e38 held dirty", "1 active, being taken over by 4a3b2c1d node2 7c3ced80 held dirty"}
+	if !slices.Equal(got, want) {
+		t.Errorf("slotsUnderRecovery = %q, want %q", got, want)
+	}
+}
+
 // localAgent serves agent requests on root in this process.
 func localAgent(t *testing.T, root string) *agentConn {
 	reqs, reqw := io.Pipe()

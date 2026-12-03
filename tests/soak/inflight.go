@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // uncertain is an operation a fault cut short. Its lane waits until the fault reads what it left.
@@ -30,6 +32,11 @@ func (d *driver) resolvePending(n *node) error {
 			close(u.done)
 		}
 	}()
+	if len(cut) > 0 {
+		if err := d.awaitRecoveries(); err != nil {
+			return fmt.Errorf("before resolving %d operations cut short on node %d: %w", len(cut), n.id, err)
+		}
+	}
 	for _, u := range cut {
 		outcome, err := d.resolve(n, u.op)
 		if err != nil {
@@ -39,6 +46,55 @@ func (d *driver) resolvePending(n *node) error {
 		d.logRecord(record{Type: "resolved", Detail: outcome, Op: Op{Seq: u.op.Seq, Lane: u.op.Lane, Node: u.op.Node}})
 	}
 	return nil
+}
+
+// recoveryTimeout bounds the wait for peers to finish replaying dead nodes' journals.
+const recoveryTimeout = 2 * time.Minute
+
+// awaitRecoveries waits until no registry slot is dead or being taken over. A node can mount again while a peer still
+// replays its earlier mount's journal, and a cut-short operation that journal holds takes effect only then.
+func (d *driver) awaitRecoveries() error {
+	deadline := time.Now().Add(recoveryTimeout)
+	for {
+		lines, err := d.slots()
+		if err != nil {
+			return err
+		}
+		busy := slotsUnderRecovery(lines)
+		if len(busy) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("registry slots still under recovery after %v: %s", recoveryTimeout, strings.Join(busy, "; "))
+		}
+		select {
+		case <-d.ctx.Done():
+			return d.ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// listSlots returns goclusterfs-fsck -list-slots output from node 1.
+func (d *driver) listSlots() ([]string, error) {
+	rc, lines, err := d.ctl.run("fsck -list-slots")
+	if err == nil && rc != "rc=0" {
+		err = fmt.Errorf("goclusterfs-fsck -list-slots ended with %s: %s", rc, strings.Join(lines, "; "))
+	}
+	return lines, err
+}
+
+var recoveringSlot = regexp.MustCompile(`^\d+\s+(dead|\S+, being taken over)\b`)
+
+// slotsUnderRecovery returns the rows of goclusterfs-fsck -list-slots output whose slot is dead or being taken over.
+func slotsUnderRecovery(lines []string) []string {
+	var busy []string
+	for _, line := range lines {
+		if recoveringSlot.MatchString(line) {
+			busy = append(busy, strings.Join(strings.Fields(line), " "))
+		}
+	}
+	return busy
 }
 
 var errUnsettled = errors.New("not settled yet")

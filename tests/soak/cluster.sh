@@ -14,7 +14,7 @@
 #   restore FAULT VM    the second half: boot and mount the node again
 #   unmount-all         unmount every node
 #   mount-all           mount every node that is not mounted
-#   fsck [-repair]      run goclusterfs-fsck on VM 1 with every node unmounted; answers
+#   fsck [FLAG]         run goclusterfs-fsck on VM 1, with every node unmounted unless FLAG is -list-slots; answers
 #                       "out <line>" for each line of its output, then "ok rc=<exit code>"
 #   save-image DEST     copy the shared disk to DEST
 #   down                stop every VM and exit

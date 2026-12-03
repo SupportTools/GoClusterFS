@@ -107,7 +107,9 @@ type driver struct {
 	// lastFree holds, per project root, the Unix ms when an operation last freed something there.
 	lastFree map[string]*atomic.Int64
 	// waitsOf reads a node's wait totals for slow-check records; nil leaves them out.
-	waitsOf   func(*node) waits
+	waitsOf func(*node) waits
+	// slots returns goclusterfs-fsck -list-slots output, read before resolving cut-short operations.
+	slots     func() ([]string, error)
 	slowestMs atomic.Int64
 	opsByKind sync.Map
 }
@@ -918,6 +920,7 @@ func newDriver(cfg config) (*driver, func(), error) {
 		d.lastFree[root] = new(atomic.Int64)
 	}
 	d.waitsOf = d.nodeWaits
+	d.slots = d.listSlots
 	cleanup := func() {
 		cancel()
 		for _, n := range d.nodes {
