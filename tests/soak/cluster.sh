@@ -17,6 +17,7 @@
 #   fsck [FLAG]         run goclusterfs-fsck on VM 1, with every node unmounted unless FLAG is -list-slots; answers
 #                       "out <line>" for each line of its output, then "ok rc=<exit code>"
 #   save-image DEST     copy the shared disk to DEST
+#   storage-events SECS what path-watch.sh logged in each VM in the last SECS seconds, as "out vmN HH:MM:SS event"
 #   down                stop every VM and exit
 
 set -uo pipefail
@@ -50,11 +51,20 @@ kill_mount() {
     ssh_run "$1" "pkill -9 -f $MOUNT_PATTERN; sleep 1; fusermount3 -uz ${GOCLUSTERFS_MOUNT} 2>/dev/null; true"
 }
 
+# Starts path-watch.sh in VM $1 unless it runs there already. Only an external target needs it: there an outage of the
+# real network or storage fails every path of a node's map at once.
+start_path_watch() {
+    [[ "$EXTERNAL_TARGET" == true ]] || return 0
+    ssh_run "$1" "cat > /root/gcfs-path-watch.sh" < "${SOAK_DIR}/path-watch.sh" &&
+        ssh_run "$1" "kill -0 \$(cat /run/gcfs-path-watch.pid 2>/dev/null) 2>/dev/null ||
+            { nohup sh /root/gcfs-path-watch.sh > /dev/null 2>&1 < /dev/null & echo \$! > /run/gcfs-path-watch.pid; }"
+}
+
 # Prints the device VM $1 mounts; an iSCSI login can name the disk anew, so it is looked up each time.
 node_device() {
     local disk
     if [[ "$MULTIPATH" == true ]]; then
-        multipath_over "$1" && echo /dev/mapper/gcfs-mpath
+        multipath_over "$1" && start_path_watch "$1" >&2 && echo /dev/mapper/gcfs-mpath
     elif [[ "$VM_STORAGE" == iscsi ]]; then
         disk=$(iscsi_disk "$1") && [[ -n "$disk" ]] && echo "/dev/$disk"
     else
@@ -86,13 +96,14 @@ relogin_node() {
     if (( pause > 0 )); then
         ssh_run "$vm_id" "kill -STOP $pid" || return 1
     fi
-    ssh_run "$vm_id" "iscsiadm -m node -T ${ISCSI_TARGET_IQN} -p ${portal} --logout > /dev/null; sleep 2; iscsiadm -m node -T ${ISCSI_TARGET_IQN} -p ${portal} --login > /dev/null" || return 1
+    ssh_run "$vm_id" "date +%s > /run/gcfs-relogin; iscsiadm -m node -T ${ISCSI_TARGET_IQN} -p ${portal} --logout > /dev/null; sleep 2; iscsiadm -m node -T ${ISCSI_TARGET_IQN} -p ${portal} --login > /dev/null" || return 1
     for i in $(seq 1 20); do
         disk=$(iscsi_disk "$vm_id")
         [[ -n "$disk" ]] && ssh_run "$vm_id" "test -b /dev/$disk" && break
         sleep 1
     done
     multipath_over "$vm_id" "$disk" || return 1
+    ssh_run "$vm_id" "rm -f /run/gcfs-relogin" || true
     if (( pause > 0 )); then
         sleep "$pause"
         ssh_run "$vm_id" "kill -CONT $pid" || true
@@ -205,6 +216,14 @@ handle() {
             ;;
         save-image)
             cp --sparse=always "${SHARED_DISK_PATH}" "$1" >&2 && reply ok
+            ;;
+        storage-events)
+            local vm_id
+            for vm_id in $(seq 1 "$NODE_COUNT"); do
+                ssh_run_capped 10 "$vm_id" "awk -v since=\$((\$(date +%s) - $1)) '\$1 >= since' /var/log/gcfs-path-watch.log 2>/dev/null" |
+                    cut -d' ' -f2- | sed "s/^/out vm$vm_id /"
+            done
+            reply ok
             ;;
         down)
             reply ok

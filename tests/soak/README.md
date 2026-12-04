@@ -53,6 +53,8 @@ The VMs use SSH ports from `-ssh-base-port` (3122), so the soak can share a host
 
 With `VM_STORAGE=iscsi` in the environment, the nodes mount the shared disk as an iSCSI LUN from a target VM, so `-format` turns on storage fencing. The hourly fsck checks that LUN too.
 
+With `ISCSI_PORTAL` and `ISCSI_TARGET_IQN` as well, the nodes log in to that external target, such as a NAS LUN, and `-relogin` maps follow the storage limit in [OPERATIONS.md](../../docs/OPERATIONS.md#distributed-lock-limits), I/O that fails within 10 seconds: `path-watch.sh` runs in each node VM, reinstates a failed path once its session is back, and fails the map's I/O 8 seconds after its last path failed. A relogin's own path change is exempt. If a run fails within 5 minutes of a node losing every path, the failure in `result.txt` starts with `storage outage (every path failed on vmN at HH:MM:SS, ...)`.
+
 ## Replay
 
 ```bash
