@@ -3,6 +3,7 @@ package fence
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
 )
 
@@ -30,8 +31,8 @@ type Rekeyer struct {
 	SlotLive func() error
 	// StallLimit is the oldest heartbeat age at which this node still writes.
 	StallLimit time.Duration
-	// Restored, if set, runs after a re-register with the heartbeat age the last check read.
-	Restored func(age time.Duration)
+	// Restored, if set, runs after a re-register with the heartbeat age the last check read and what found the loss.
+	Restored func(age time.Duration, cause error)
 	// Refused, if set, runs with writes still held when Rekey fails, so the node can stop before a held write lands
 	// through a registration that a failed unregister left behind.
 	Refused func(err error)
@@ -41,38 +42,60 @@ type Rekeyer struct {
 	beforeRegister, afterRegister func()
 }
 
-// Rekey restores this node's key after a write met a reservation conflict. Unless every check passes, it leaves this
-// host unregistered and returns why.
-func (k *Rekeyer) Rekey() error {
-	if !k.last.IsZero() && time.Since(k.last) < RekeyWindow {
-		return fmt.Errorf("the device lost this node's key again %v after the last re-register; a path that keeps losing its session needs a remount",
-			time.Since(k.last).Round(time.Second))
+// errSessionCheck is the cause CheckSession gives a rekey.
+var errSessionCheck = errors.New("a path no longer holds this node's key")
+
+// FoundBy names what found a lost key, from the cause its rekey got.
+func FoundBy(cause error) string {
+	switch {
+	case errors.Is(cause, errSessionCheck):
+		return "the session check"
+	case errors.Is(cause, ErrSessionUnregistered):
+		return "a refused preempt of a dead peer"
+	case errors.Is(cause, syscall.EBADE):
+		return "a refused write"
 	}
+	return fmt.Sprint(cause)
+}
+
+// Rekey restores this node's key after cause, a refused write or another check, found it lost. Unless every check
+// passes, it leaves this host unregistered and returns why.
+func (k *Rekeyer) Rekey(cause error) error {
 	return k.HoldWrites(func() error {
-		err := k.rekey()
-		if err != nil && k.Refused != nil {
-			k.Refused(err)
+		age, err := k.rekey()
+		switch {
+		case err != nil:
+			err = fmt.Errorf("%w; found by %s", err, FoundBy(cause))
+			if k.Refused != nil {
+				k.Refused(err)
+			}
+		case k.Restored != nil:
+			k.Restored(age, cause)
 		}
 		return err
 	})
 }
 
-func (k *Rekeyer) rekey() error {
+func (k *Rekeyer) rekey() (time.Duration, error) {
+	if !k.last.IsZero() && time.Since(k.last) < RekeyWindow {
+		return 0, fmt.Errorf("the device lost this node's key again %v after the last re-register; a path that keeps losing its session needs a remount",
+			time.Since(k.last).Round(time.Second))
+	}
 	key := k.PR.Key()
 	paths, closePaths, err := k.PR.Paths()
 	if err != nil {
-		return fmt.Errorf("finding the device's paths: %w", err)
+		return 0, fmt.Errorf("finding the device's paths: %w", err)
 	}
 	defer closePaths()
 	lost, err := lostPaths(paths, key)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(lost) == 0 {
-		return errors.New("every path still holds this node's key, so the conflict has another cause")
+		return 0, errors.New("every path still holds this node's key, so the conflict has another cause")
 	}
 	if err := errors.Join(k.listedBefore(), k.live()); err != nil {
-		return err
+		return 0, err
 	}
 	if k.beforeRegister != nil {
 		k.beforeRegister()
@@ -81,7 +104,7 @@ func (k *Rekeyer) rekey() error {
 	var added []*PR
 	for _, path := range lost {
 		if err := path.Register(); err != nil {
-			return unregister(fmt.Errorf("registering the key again: %w", err), added)
+			return 0, unregister(fmt.Errorf("registering the key again: %w", err), added)
 		}
 		added = append(added, path)
 	}
@@ -95,13 +118,10 @@ func (k *Rekeyer) rekey() error {
 		err = k.PR.Reserve()
 	}
 	if err != nil {
-		return unregister(err, added)
+		return 0, unregister(err, added)
 	}
 	k.last = time.Now()
-	if k.Restored != nil {
-		k.Restored(age)
-	}
-	return nil
+	return age, nil
 }
 
 // lostPaths probes each path for key and returns the ones that no longer hold it. A path that holds the key takes the
@@ -139,7 +159,7 @@ func (k *Rekeyer) listedBefore() error {
 	case err != nil:
 		return fmt.Errorf("listing the device's keys, which shows whether a peer preempted this node: %w", err)
 	case n == 0:
-		return fmt.Errorf("the device lists no registration of key %#x, so a peer preempted this node", k.PR.Key())
+		return fmt.Errorf("the device lists no registration of key %#x: another node or an operator revoked it, or the storage lost it", k.PR.Key())
 	}
 	return nil
 }
@@ -152,7 +172,7 @@ func (k *Rekeyer) listedAfter(added int) error {
 	case err != nil:
 		return fmt.Errorf("listing the device's keys after the register: %w", err)
 	case n <= added:
-		return fmt.Errorf("after registering %d paths the device lists %d registrations of key %#x, so the ones from before are gone: a peer preempted this node",
+		return fmt.Errorf("after registering on %d path(s) the device lists %d registration(s) of key %#x, no more than this node made, so this node cannot prove that no other node revoked its key",
 			added, n, k.PR.Key())
 	}
 	return nil

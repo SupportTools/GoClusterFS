@@ -3785,7 +3785,7 @@ test_fencing_stalled_writer() {
         result=1
     fi
     # While the refused write lists keys before it stops the node, another write's stall check may stop it first.
-    if ! sed -n '/fencing stalled writer pr/,$p' "$(get_vm_mount_log 1)" | grep -q "The device refused a write\|without a heartbeat, so a peer may have replayed it"; then
+    if ! sed -n '/fencing stalled writer pr/,$p' "$(get_vm_mount_log 1)" | grep -q "cannot show that it still holds its reservation key\|without a heartbeat, so a peer may have replayed it"; then
         log_error "VM 1 reported neither the refused write nor its stall"
         result=1
     fi
@@ -3827,7 +3827,7 @@ test_fencing_paused_vm() {
         log_error "VM $paused still runs 30s after it resumed"
         result=1
     fi
-    if sed -n "/$marker/,\$p" "$(get_vm_mount_log "$paused")" | grep -q "The device refused a write"; then
+    if sed -n "/$marker/,\$p" "$(get_vm_mount_log "$paused")" | grep -q "cannot show that it still holds its reservation key"; then
         log_info "VM $paused stopped on a refused write"
     else
         log_info "VM $paused stopped without a refused write: an I/O error or its slot check came first"
@@ -4701,7 +4701,7 @@ test_fencing_session_relogin() {
         log_error "the device lists VM 1's key $keys times after the re-register, want 3: the old session, the other path and the relogged path"
         result=1
     fi
-    if sed -n "/$marker/,\$p" "$(get_vm_mount_log 1)" | grep -q "lost this node's key again\|The device refused a write"; then
+    if sed -n "/$marker/,\$p" "$(get_vm_mount_log 1)" | grep -q "lost this node's key again\|cannot show that it still holds its reservation key"; then
         log_error "VM 1 lost its key again before VM 2 preempted it"
         result=1
     fi
@@ -4710,7 +4710,7 @@ test_fencing_session_relogin() {
     preempted="fencing relogin preempt $(date +%s)"
     mark_vm_logs "$preempted"
     ssh_run 2 "sg_persist --out --preempt-abort --param-rk=$(reservation_key 2) --param-sark=$(reservation_key 1) --prout-type=7 $(cluster_device) > /dev/null" || result=1
-    wait_log 1 "a peer preempted this node\|lost this node's key again" 60 "$preempted" || result=1
+    wait_log 1 "lists no registration of key\|no other node revoked its key\|lost this node's key again" 60 "$preempted" || result=1
     if ! wait_stopped 1 30; then
         log_error "VM 1 still runs 30s after its key was preempted"
         result=1
@@ -4926,7 +4926,7 @@ rekey_pause_case() {
     if [[ "$mode" == *register ]]; then
         local log
         log=$(sed -n "/$marker/,\$p" "$(get_vm_mount_log "$paused")")
-        if ! grep -q "which is revoking" <<< "$log" || ! grep -q "a peer preempted this node" <<< "$log"; then
+        if ! grep -q "which is revoking" <<< "$log" || ! grep -q "lists no registration of key\|no other node revoked its key" <<< "$log"; then
             log_error "$mode_label: VM $paused's re-register did not stop on both VM $peer's intent and the key listing"
             result=1
         fi
@@ -5062,7 +5062,7 @@ hostile_dump_logs() {
 # acknowledged no create but one whose writes were already queued when the stall began.
 hostile_check_taken_slot_stops() {
     local acked
-    if ! sed -n "/$1/,\$p" "$(get_vm_mount_log 1)" | grep -qE "is no longer this node's: (the slot is empty|a peer declared this node dead)|may no longer be this node's: it went|The device refused a write from this node"; then
+    if ! sed -n "/$1/,\$p" "$(get_vm_mount_log 1)" | grep -qE "is no longer this node's: (the slot is empty|a peer declared this node dead)|may no longer be this node's: it went|cannot show that it still holds its reservation key"; then
         log_error "VM 1 did not stop on its stall, on finding its slot taken, or on a refused write"
         sed -n "/$1/,\$p" "$(get_vm_mount_log 1)" | grep -E 'ERROR|no longer|stopping' | head -5
         return 1

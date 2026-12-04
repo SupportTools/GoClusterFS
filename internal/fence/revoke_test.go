@@ -45,6 +45,8 @@ type reloginWorld struct {
 	survivor, victim *PR
 	dev              *storage.Device
 	restores, fenced atomic.Int32
+	// foundBy is what found the loss the last re-register restored.
+	foundBy atomic.Value
 }
 
 func newReloginWorld(t *testing.T, target *Target, survivorSession, victimSession string) *reloginWorld {
@@ -75,7 +77,10 @@ func newReloginWorld(t *testing.T, target *Target, survivorSession, victimSessio
 		HeartbeatAge: func() time.Duration { return time.Second },
 		SlotLive:     func() error { return nil },
 		StallLimit:   15 * time.Second,
-		Restored:     func(time.Duration) { w.restores.Add(1) },
+		Restored: func(_ time.Duration, cause error) {
+			w.restores.Add(1)
+			w.foundBy.Store(FoundBy(cause))
+		},
 	}
 	w.dev.SetRekey(k.Rekey)
 	w.dev.SetFencedHandler(func(error) { w.fenced.Add(1) })
@@ -96,8 +101,8 @@ func TestSessionCheckLetsAReloginSurvivorRevokeADeadPeer(t *testing.T) {
 	if stopped, err := CheckSession(w.survivor, w.dev); stopped || err != nil {
 		t.Fatalf("CheckSession = stopped %v, %v", stopped, err)
 	}
-	if w.restores.Load() != 1 {
-		t.Fatalf("%d re-registers after the session check, want 1", w.restores.Load())
+	if w.restores.Load() != 1 || w.foundBy.Load() != "the session check" {
+		t.Fatalf("%d re-registers after the session check, found by %v; want 1, found by the session check", w.restores.Load(), w.foundBy.Load())
 	}
 	if err := Revoke(w.dev, w.survivor, w.victim.Key()); err != nil {
 		t.Fatalf("the survivor's preempt: %v", err)
@@ -118,6 +123,9 @@ func TestPreemptRegistersAReloginSurvivorAndRevokes(t *testing.T) {
 		t.Errorf("victim writes %v, re-registers %d, fenced %d; want the victim shut out by one re-register",
 			w.target.MayWrite("v/1"), w.restores.Load(), w.fenced.Load())
 	}
+	if found := w.foundBy.Load(); found != "a refused preempt of a dead peer" {
+		t.Errorf("the re-register's loss was found by %v, want the refused preempt", found)
+	}
 }
 
 // A second rekey inside RekeyWindow would stop the node for one relogin.
@@ -132,8 +140,9 @@ func TestOneReloginIsOneLoss(t *testing.T) {
 		if err := w.dev.Rekey(gen, ErrSessionUnregistered); err != nil {
 			t.Errorf("the session check's rekey of the same loss: %v", err)
 		}
-		if w.restores.Load() != 1 || w.fenced.Load() != 0 {
-			t.Errorf("re-registers %d, fenced %d; want one re-register and no stop", w.restores.Load(), w.fenced.Load())
+		if w.restores.Load() != 1 || w.fenced.Load() != 0 || w.foundBy.Load() != "a refused write" {
+			t.Errorf("re-registers %d, fenced %d, found by %v; want one re-register found by the refused write, and no stop",
+				w.restores.Load(), w.fenced.Load(), w.foundBy.Load())
 		}
 	})
 	t.Run("together", func(t *testing.T) {
@@ -178,7 +187,7 @@ func (r *refusingOnce) Preempt(uint64) error {
 
 func TestPreemptRekeysOutsideTheQuiesce(t *testing.T) {
 	dev := openReloginDeviceUnclosed(t)
-	dev.SetRekey(func() error { return dev.HoldWrites(func() error { return nil }) })
+	dev.SetRekey(func(error) error { return dev.HoldWrites(func() error { return nil }) })
 	wrote := make(chan error, 1)
 	pr := &refusingOnce{during: func() {
 		go func() {

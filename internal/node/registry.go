@@ -288,15 +288,18 @@ type SlotLoss struct {
 	Stalled time.Duration
 	// Paused is set when this node went so long without a heartbeat that a peer may have replayed it.
 	Paused bool
-	// Fenced is the device's refusal of a write after another node revoked this node's access.
+	// Fenced is why this node cannot show that it still holds its reservation key: a refused rekey's reason, or the
+	// device's refusal of a write.
 	Fenced error
 }
 
 // String names the loss for a log line, with "owner" only when another node holds the slot.
 func (l SlotLoss) String() string {
 	switch {
+	case errors.Is(l.Fenced, unix.EBADE):
+		return "This node cannot show that it still holds its reservation key: the device refused a write with a reservation conflict"
 	case l.Fenced != nil:
-		return fmt.Sprintf("The device refused a write from this node (%v): another node declared it dead and revoked its access", l.Fenced)
+		return fmt.Sprintf("This node cannot show that it still holds its reservation key: %v", l.Fenced)
 	case l.Paused:
 		return fmt.Sprintf("Node registry slot %d may no longer be this node's: it went %v without a heartbeat, so a peer may have replayed it",
 			l.Slot, l.Stalled.Round(time.Millisecond))

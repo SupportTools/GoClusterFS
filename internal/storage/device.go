@@ -107,7 +107,7 @@ type Device struct {
 	fencedOnce    sync.Once
 	gone          atomic.Pointer[func(error)]
 	goneOnce      sync.Once
-	rekey         atomic.Pointer[func() error]
+	rekey         atomic.Pointer[func(error) error]
 	rekeyMu       sync.Mutex
 	rekeyGen      atomic.Uint64
 	rekeyFailed   bool
@@ -485,10 +485,10 @@ func (d *Device) SetFencedHandler(fenced func(error)) {
 	d.fenced.Store(&fenced)
 }
 
-// SetRekey makes a write, sync or discard that fails with EBADE call rekey first, outside every device lock. When
-// rekey restores this node's access it returns nil and the I/O runs again; when it fails, the fenced handler runs and
-// rekey is not called again.
-func (d *Device) SetRekey(rekey func() error) {
+// SetRekey makes a write, sync or discard that fails with EBADE call rekey first, outside every device lock, with
+// what found the loss: EBADE, or the cause given to Rekey. When rekey restores this node's access it returns nil and
+// the I/O runs again; when it fails, the fenced handler runs and rekey is not called again.
+func (d *Device) SetRekey(rekey func(cause error) error) {
 	d.rekey.Store(&rekey)
 }
 
@@ -513,7 +513,7 @@ func (d *Device) restored(gen uint64, err error) bool {
 	d.rekeyMu.Lock()
 	again := d.rekeyGen.Load() != gen
 	if !again && !d.rekeyFailed {
-		if (*rekey)() == nil {
+		if (*rekey)(err) == nil {
 			d.rekeyGen.Add(1)
 			again = true
 		} else {

@@ -690,7 +690,7 @@ func TestRekeyedWriteRunsAgain(t *testing.T) {
 		return syscall.EBADE
 	})
 	var rekeys atomic.Int32
-	dev.SetRekey(func() error {
+	dev.SetRekey(func(error) error {
 		rekeys.Add(1)
 		restored.Store(true)
 		return nil
@@ -725,7 +725,7 @@ func TestFailedRekeyFences(t *testing.T) {
 	dev := openTwoSectorDevice(t)
 	dev.SetWriteFault(func(int64) error { return syscall.EBADE })
 	var rekeys, fenced atomic.Int32
-	dev.SetRekey(func() error {
+	dev.SetRekey(func(error) error {
 		rekeys.Add(1)
 		return errors.New("slot taken")
 	})

@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - A heartbeat write that took more than 5 seconds stopped the node, although it landed within the 15 seconds after which a peer may take a node over. A storage path failover of about 8 seconds whose I/O queued stopped a node this way. Such a node now keeps running, and its data writes wait for a heartbeat less than 5 seconds old. A node still stops when its heartbeat writes fail for 5 seconds, as when storage fails I/O instead of queuing it, and when a heartbeat lands more than 15 seconds after the last one.
+- A fenced node that stopped because it could not prove it still held its reservation key said that another node had declared it dead and revoked its access, even when no node had acted: after its storage path lost its key a second time within 10 minutes, or when the device listed no more registrations of its key than its own re-register made, as after an iSCSI session drop on some targets. The stop line now says the node cannot show that it still holds its key and gives the reason, and it names a peer only when the node's registry slot shows that peer taking it over. The re-register's log line names what found the lost key: a refused write, the session check, or a refused preempt.
 
 ## [0.1.0-rc1] - 2026-12-04
 
