@@ -924,6 +924,7 @@ func (r *Registry) beat(slotIdx int) error {
 	}
 	takenOver := err == nil && !ours
 	paused := r.sinceLastBeat()
+	landed := false
 	if ours && paused <= stallLimit {
 		r.beatSeq++
 		slot.HeartbeatSeq = r.beatSeq
@@ -934,6 +935,7 @@ func (r *Registry) beat(slotIdx int) error {
 		if r.writeSlot(slotIdx, slot) == nil {
 			if paused = r.sinceLastBeat(); paused <= stallLimit {
 				r.lastBeat.Store(int64(issued))
+				landed = true
 			}
 		}
 	}
@@ -946,7 +948,7 @@ func (r *Registry) beat(slotIdx int) error {
 		loss = SlotLoss{Slot: slotIdx, Taken: true, Owner: slot.UUID, Local: r.localUUID, Stalled: sinceBeat}
 	case paused > stallLimit:
 		loss = SlotLoss{Slot: slotIdx, Paused: true, Local: r.localUUID, Stalled: paused}
-	case sinceBeat > HeartbeatTimeout/2:
+	case !landed && sinceBeat > HeartbeatTimeout/2:
 		loss = SlotLoss{Slot: slotIdx, Local: r.localUUID, Stalled: sinceBeat}
 	default:
 		return nil
