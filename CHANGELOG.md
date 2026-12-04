@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A heartbeat write that took more than 5 seconds stopped the node, although it landed within the 15 seconds after which a peer may take a node over. A storage path failover of about 8 seconds whose I/O queued stopped a node this way. Such a node now keeps running, and its data writes wait for a heartbeat less than 5 seconds old. A node still stops when its heartbeat writes fail for 5 seconds, as when storage fails I/O instead of queuing it, and when a heartbeat lands more than 15 seconds after the last one.
+
 ## [0.1.0-rc1] - 2026-12-04
 
 ### Upgrade notes
@@ -147,7 +151,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- A heartbeat write that took more than 5 seconds stopped the node, although it landed within the 15 seconds after which a peer may take a node over. A storage path failover of about 8 seconds whose I/O queued stopped a node this way. Such a node now keeps running, and its data writes wait for a heartbeat less than 5 seconds old. A node still stops when its heartbeat writes fail for 5 seconds, as when storage fails I/O instead of queuing it, and when a heartbeat lands more than 15 seconds after the last one.
 - A write over a sparse clone could fail with EIO when the node's journal filled during the write. Before each save of the file's block map, the write commits a journal record for the reserve blocks it used: about 24 records for a 1 MB write at 8 KB blocks, against room for 3. Those records now leave the write's largest room to its main record, so when the journal fills, the write takes back what it had not saved and runs again at once with blocks from the bitmap, which need no records of their own, still holding the file's I/O lock: readers never see it half done. Fallocate that grows a file now waits for journal room like a write, instead of failing with EIO when the journal is full.
 - Writes to a file with more extents than one extent-tree leaf holds, 1022 at 8 KB blocks and 2048 at 1 MB, took the slow allocation path for every new block: four device syncs and a journal record per block. At 8 KB blocks, appending to such a file ran at about 1.3 MB/s instead of 120 MB/s, and random 4K to 1M writes into it at 3 MB/s instead of 49 MB/s; at 1 MB blocks the effect was small. A new block now goes on the fast path unless the tree leaf it lands in is full.
 - On an LIO target, a node that stayed mounted through an iSCSI logout and login could no longer revoke a dead peer. LIO kept its key under the old session, took its writes, and refused every preempt from the new session, so a cluster whose surviving nodes had all logged in again could not take a failed node over, and that node's locks stayed held. Every 5 seconds, and when a preempt is refused, a node now checks each path for its key and registers it again on a path that lost it, with the same checks as after a refused write: its key is still listed and its slot shows no takeover; otherwise it stops. `goclusterfs-fsck -repair` reports a refused preempt from such a session and says to run it again.
