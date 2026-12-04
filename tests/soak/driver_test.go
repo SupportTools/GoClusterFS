@@ -148,6 +148,22 @@ func TestSlotsUnderRecoveryAreDeadOrBeingTakenOver(t *testing.T) {
 	}
 }
 
+// A failure soon after a storage outage names the outage first, so the report does not blame the fault running then.
+func TestOutageSummaryNamesNodesThatLostEveryPath(t *testing.T) {
+	lines := []string{
+		"vm1 11:13:25 every path failed",
+		"vm1 11:13:34 every path failed for 9s; failing I/O",
+		"vm2 11:13:25 every path failed",
+		"vm3 11:13:41 reinstated path 8:16",
+	}
+	if got, want := outageSummary(lines), "every path failed on vm1 at 11:13:25, vm2 at 11:13:25"; got != want {
+		t.Errorf("outageSummary = %q, want %q", got, want)
+	}
+	if got := outageSummary([]string{"vm3 11:13:41 reinstated path 8:16"}); got != "" {
+		t.Errorf("outageSummary of a reinstated path alone = %q, want none", got)
+	}
+}
+
 // localAgent serves agent requests on root in this process.
 func localAgent(t *testing.T, root string) *agentConn {
 	reqs, reqw := io.Pipe()

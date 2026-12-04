@@ -997,12 +997,44 @@ func run(cfg config) error {
 	return d.finish()
 }
 
+// storageOutage names the nodes that lost every storage path in the 5 minutes before now, from what path-watch.sh
+// logged in their VMs, or returns "".
+func (d *driver) storageOutage() string {
+	_, lines, err := d.ctl.run("storage-events 300")
+	if err != nil {
+		log.Printf("storage events: %v", err)
+		return ""
+	}
+	return outageSummary(lines)
+}
+
+// outageSummary names each VM in storage-events lines ("vmN HH:MM:SS event") that logged "every path failed".
+func outageSummary(lines []string) string {
+	var lost []string
+	for _, line := range lines {
+		vm, rest, _ := strings.Cut(line, " ")
+		at, event, _ := strings.Cut(rest, " ")
+		if event == "every path failed" {
+			lost = append(lost, vm+" at "+at)
+		}
+	}
+	if len(lost) == 0 {
+		return ""
+	}
+	return "every path failed on " + strings.Join(lost, ", ")
+}
+
 // finish writes the outcome and, after a failure, keeps the shared disk for analysis.
 func (d *driver) finish() error {
 	if d.failure == "" {
 		return os.WriteFile(filepath.Join(d.cfg.out, "result.txt"), []byte("PASS "+d.report()+"\n"), 0o644)
 	}
-	text := "FAIL " + d.failure + "\n" + d.report() + "\n"
+	failure := d.failure
+	if outage := d.storageOutage(); outage != "" {
+		failure = "storage outage (" + outage + "), then " + d.failure
+		log.Printf("FAILURE follows a storage outage: %s", outage)
+	}
+	text := "FAIL " + failure + "\n" + d.report() + "\n"
 	if err := os.WriteFile(filepath.Join(d.cfg.out, "result.txt"), []byte(text), 0o644); err != nil {
 		return err
 	}
