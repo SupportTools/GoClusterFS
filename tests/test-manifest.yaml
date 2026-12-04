@@ -6956,6 +6956,13 @@ scenarios:
     environments:
       go: internal/goclusterfs/extent_fast_path_test.go::TestAppendPastOneTreeLeafSyncsAFewTimes
 
+  - id: node-slow-heartbeat-write-keeps-slot
+    name: A slow heartbeat write that lands in time keeps the slot
+    description: A heartbeat write that takes 6 s but lands within stallLimit leaves the node running with its slot; a data write still waits for a heartbeat issued less than HeartbeatTimeout/2 ago
+    priority: go_only
+    environments:
+      go: internal/node/slow_beat_test.go::TestSlowHeartbeatWriteKeepsTheSlot
+
   - id: fencing-takeover-after-relogin
     name: A node that survived a relogin registers its key on the new session and revokes a stalled peer
     description: VM 1 mounts on a dm-multipath map while VM 2 holds the reservation; VM 1's session logs out and in under write load and VM 1 keeps writing; within a failure scan VM 1 registers its key on the new session, which LIO otherwise leaves only under the old one and from which it refuses preempts; VM 2 is paused with QEMU stop, VM 1 revokes and replays it, VM 2 resumes and stops, its queued write does not land, and fsck finds the volume clean
