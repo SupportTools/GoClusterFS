@@ -1019,7 +1019,7 @@ func requireTakeoverIntent(dev *storage.Device, sb *superblock.Superblock) error
 
 // restoreKey lets this node register its reservation key again when its storage path lost it, as a dm-multipath path
 // that logged out and in again does, and logs why when the node stops instead.
-func restoreKey(pr *fence.PR, dev *storage.Device, reg *node.Registry, slotIdx int) func() error {
+func restoreKey(pr *fence.PR, dev *storage.Device, reg *node.Registry, slotIdx int) func(cause error) error {
 	k := &fence.Rekeyer{
 		PR:           pr,
 		HoldWrites:   dev.HoldWrites,
@@ -1027,22 +1027,17 @@ func restoreKey(pr *fence.PR, dev *storage.Device, reg *node.Registry, slotIdx i
 		SlotLive:     func() error { return reg.SlotLive(slotIdx) },
 		StallLimit:   node.StallLimit,
 		Refused: func(err error) {
-			log.Printf("[WARN] Fencing: a path lost this node's reservation key or a write met a reservation conflict, and this node does not register its key again: %v", err)
+			log.Printf("[WARN] Fencing: this node does not register its reservation key again: %v", err)
 			reg.Fenced(err)
 		},
-		Restored: func(age time.Duration) {
+		Restored: func(age time.Duration, cause error) {
 			reg.NoteKeyRestore()
-			log.Printf("[WARN] Fencing: the device no longer knew this node's reservation key %#x, as after its storage path logged out and in again; "+
-				"registered it again with every write held, %v after the last heartbeat. A second loss within %v stops the node", pr.Key(), age.Round(time.Millisecond), fence.RekeyWindow)
+			log.Printf("[WARN] Fencing: %s found that the device no longer knew this node's reservation key %#x, as after its storage path logged out and in again; "+
+				"registered it again with every write held, %v after the last heartbeat. A second loss within %v stops the node",
+				fence.FoundBy(cause), pr.Key(), age.Round(time.Millisecond), fence.RekeyWindow)
 		},
 	}
-	return func() error {
-		err := k.Rekey()
-		if err != nil {
-			log.Printf("[WARN] Fencing: this node does not register its key again: %v", err)
-		}
-		return err
-	}
+	return k.Rekey
 }
 
 // openForFencing opens the device again for its reservation ioctls and host lock, which must outlive the device's

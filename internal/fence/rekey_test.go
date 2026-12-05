@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -136,8 +137,8 @@ func TestRekeyRestoresALostKey(t *testing.T) {
 	w.loseSession()
 	k := w.rekeyer()
 	var restored time.Duration
-	k.Restored = func(age time.Duration) { restored = age }
-	if err := k.Rekey(); err != nil {
+	k.Restored = func(age time.Duration, _ error) { restored = age }
+	if err := k.Rekey(syscall.EBADE); err != nil {
 		t.Fatalf("Rekey: %v", err)
 	}
 	if !w.nodeRegistered() || restored != 5*time.Second {
@@ -160,7 +161,7 @@ func TestRekeyStalledBeforeRegisterLandsNoWrite(t *testing.T) {
 	registeredInStall := false
 	k.afterRegister = func() { registeredInStall = w.nodeRegistered() }
 	k.beforeRegister = func() { w.takeOver(t) }
-	err := k.Rekey()
+	err := k.Rekey(syscall.EBADE)
 	if err == nil || !strings.Contains(err.Error(), "past the 15s") {
 		t.Errorf("Rekey: %v, want the second check to fail on the heartbeat age", err)
 	}
@@ -181,7 +182,7 @@ func TestRekeyStalledAfterRegisterLandsNoWrite(t *testing.T) {
 	w.age.Store(int64(14 * time.Second))
 	k := w.rekeyer()
 	k.afterRegister = func() { w.takeOver(t) }
-	if err := k.Rekey(); err == nil {
+	if err := k.Rekey(syscall.EBADE); err == nil {
 		t.Error("Rekey passed after the peer took this node over")
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -191,7 +192,7 @@ func TestRekeyStalledAfterRegisterLandsNoWrite(t *testing.T) {
 }
 
 // Rekey sends no register when the host still holds its key, when the slot is Dead, when the heartbeat is past the
-// stall limit, or for a second loss inside RekeyWindow.
+// stall limit, or for a second loss inside RekeyWindow, and Refused gets the reason, which the node's stop line shows.
 func TestRekeyRefusesWithoutRegistering(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -209,9 +210,14 @@ func TestRekeyRefusesWithoutRegistering(t *testing.T) {
 			tc.setup(w, k)
 			registers := 0
 			k.beforeRegister = func() { registers++ }
-			err := k.Rekey()
+			var refused error
+			k.Refused = func(err error) { refused = err }
+			err := k.Rekey(syscall.EBADE)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || registers != 0 {
 				t.Errorf("Rekey: %v after %d registers; want an error naming %q and no register", err, registers, tc.want)
+			}
+			if refused == nil || refused.Error() != err.Error() || !strings.Contains(refused.Error(), "found by a refused write") {
+				t.Errorf("Refused got %v; want Rekey's error, naming the refused write that found the loss", refused)
 			}
 		})
 	}
@@ -245,9 +251,9 @@ func TestRekeyAfterAPausedClockLandsNoWrite(t *testing.T) {
 			if k.afterRegister == nil {
 				k.afterRegister = func() { registeredAfterPreempt = w.nodeRegistered() }
 			}
-			err := k.Rekey()
+			err := k.Rekey(syscall.EBADE)
 			w.dead.Store(true)
-			if err == nil || !strings.Contains(err.Error(), "revoking") || !strings.Contains(err.Error(), "a peer preempted this node") {
+			if !refusedByListing(err) || !strings.Contains(err.Error(), "revoking") {
 				t.Errorf("Rekey: %v, want both the intent and the key listing to refuse", err)
 			}
 			if registeredAfterPreempt != tc.registers {
@@ -281,7 +287,7 @@ func TestRekeyThatCannotUnregisterStopsWithWritesHeld(t *testing.T) {
 		}
 		w.exited.Store(true)
 	}
-	if err := k.Rekey(); err == nil || !strings.Contains(err.Error(), "path down") {
+	if err := k.Rekey(syscall.EBADE); err == nil || !strings.Contains(err.Error(), "path down") {
 		t.Errorf("Rekey: %v, want the intent and the failed unregister", err)
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -310,9 +316,9 @@ func TestRekeyRefusesAPreemptWithoutAnIntent(t *testing.T) {
 			w.age.Store(int64(time.Second))
 			k := w.rekeyer()
 			tc.pause(w, k, t)
-			err := k.Rekey()
+			err := k.Rekey(syscall.EBADE)
 			w.dead.Store(true)
-			if err == nil || !strings.Contains(err.Error(), "a peer preempted this node") {
+			if !refusedByListing(err) {
 				t.Errorf("Rekey: %v, want the key listing to refuse", err)
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -332,7 +338,7 @@ func TestRekeyRefusesAnIntentBeforeThePreempt(t *testing.T) {
 	k := w.rekeyer()
 	registers := 0
 	k.beforeRegister = func() { registers++ }
-	err := k.Rekey()
+	err := k.Rekey(syscall.EBADE)
 	if err == nil || !strings.Contains(err.Error(), "revoking") || strings.Contains(err.Error(), "preempted") || registers != 0 {
 		t.Errorf("Rekey: %v after %d registers; want only the slot to refuse, before any register", err, registers)
 	}
@@ -346,7 +352,7 @@ func TestRekeyWithoutAKeyListingRegistersNothing(t *testing.T) {
 	k := w.rekeyer()
 	registers := 0
 	k.beforeRegister = func() { registers++ }
-	if err := k.Rekey(); !errors.Is(err, ErrUnsupported) || registers != 0 {
+	if err := k.Rekey(syscall.EBADE); !errors.Is(err, ErrUnsupported) || registers != 0 {
 		t.Errorf("Rekey: %v after %d registers; want ErrUnsupported and no register", err, registers)
 	}
 }
@@ -399,9 +405,9 @@ func TestRekeyOnTwoPaths(t *testing.T) {
 					}
 				}
 			}
-			err := k.Rekey()
+			err := k.Rekey(syscall.EBADE)
 			if tc.preempt || tc.during {
-				if err == nil || !strings.Contains(err.Error(), "a peer preempted this node") || target.MayWrite("n#0") || target.MayWrite("n#1") {
+				if !refusedByListing(err) || target.MayWrite("n#0") || target.MayWrite("n#1") {
 					t.Errorf("Rekey: %v, paths write: %v %v; want the key listing to refuse and neither path writing",
 						err, target.MayWrite("n#0"), target.MayWrite("n#1"))
 				}
@@ -461,7 +467,7 @@ func TestRekeyOnNVMeRefuses(t *testing.T) {
 				if err := peer.Preempt(node.Key()); err != nil {
 					t.Fatal(err)
 				}
-				want = "a peer preempted this node"
+				want = "lists no registration of key"
 			}
 			registers := 0
 			k := &Rekeyer{
@@ -472,7 +478,7 @@ func TestRekeyOnNVMeRefuses(t *testing.T) {
 				StallLimit:     15 * time.Second,
 				beforeRegister: func() { registers++ },
 			}
-			if err := k.Rekey(); err == nil || !strings.Contains(err.Error(), want) || registers != 0 {
+			if err := k.Rekey(syscall.EBADE); err == nil || !strings.Contains(err.Error(), want) || registers != 0 {
 				t.Errorf("Rekey: %v after %d registers; want an error naming %q and no register", err, registers, want)
 			}
 			if target.MayWrite("host") == preempted {
@@ -524,7 +530,7 @@ func TestLeaveAfterARekeyOverTwoPathsLeavesNoKey(t *testing.T) {
 		SlotLive:     func() error { return nil },
 		StallLimit:   15 * time.Second,
 	}
-	if err := k.Rekey(); err != nil {
+	if err := k.Rekey(syscall.EBADE); err != nil {
 		t.Fatalf("Rekey: %v", err)
 	}
 	if n, _ := node.Registrations(); n != 3 {
@@ -537,4 +543,9 @@ func TestLeaveAfterARekeyOverTwoPathsLeavesNoKey(t *testing.T) {
 	if n, _ := node.Registrations(); n != 0 {
 		t.Errorf("%d registrations of the key left after Leave, want none", n)
 	}
+}
+
+// refusedByListing reports whether err is the key listing's refusal, from before or after the register.
+func refusedByListing(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "lists no registration of key") || strings.Contains(err.Error(), "no other node revoked its key"))
 }

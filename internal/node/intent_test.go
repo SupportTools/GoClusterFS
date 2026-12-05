@@ -68,7 +68,7 @@ func TestRekeyDuringATakeoverReadsTheIntent(t *testing.T) {
 				},
 				StallLimit: StallLimit,
 			}
-			err := k.Rekey()
+			err := k.Rekey(syscall.EBADE)
 			close(resume)
 			if rerr := <-recovered; rerr != nil {
 				t.Fatalf("survivor's recovery: %v", rerr)

@@ -26,5 +26,5 @@ func CheckSession(pr *PR, dev HeldDevice) (stopped bool, err error) {
 	if err != nil || !lost {
 		return false, err
 	}
-	return dev.Rekey(gen, ErrSessionUnregistered) != nil, nil
+	return dev.Rekey(gen, errSessionCheck) != nil, nil
 }

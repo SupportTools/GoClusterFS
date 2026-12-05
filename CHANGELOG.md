@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - A heartbeat write that took more than 5 seconds stopped the node, although it landed within the 15 seconds after which a peer may take a node over. A storage path failover of about 8 seconds whose I/O queued stopped a node this way. Such a node now keeps running, and its data writes wait for a heartbeat less than 5 seconds old. A node still stops when its heartbeat writes fail for 5 seconds, as when storage fails I/O instead of queuing it, and when a heartbeat lands more than 15 seconds after the last one.
+- A fenced node that stopped because it could not prove it still held its reservation key said another node had declared it dead, even when no node had acted. The stop line now gives the reason, and the re-register line names what found the lost key.
 
 ## [0.1.0-rc1] - 2026-12-04
 
