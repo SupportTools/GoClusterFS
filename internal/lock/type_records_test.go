@@ -173,6 +173,42 @@ func TestLocksOfOneTypeAreTakenInRecordOrder(t *testing.T) {
 	release(t, m, LockTypeInode, low)
 }
 
+// A goroutine holding two sector locks in record order takes the lower one again once its slot is older than
+// renewAfter, as a rename does when it writes a parent's inode more than 5 s after taking both parents' sectors. The
+// retake renews this node's slot and waits for no other node, so the record order must not refuse it.
+func TestRetakingAHeldLockWithAnAgedSlotIgnoresRecordOrder(t *testing.T) {
+	const region = layoutRows * RowSize
+	dev, cleanup := createTestDevice(t, region)
+	defer cleanup()
+	m := newTestNode(dev, 0, region, 1)
+	setTimings(func(t *timings) { t.renewAfter = 0 }, m)
+
+	low, high := uint64(1), uint64(2)
+	for m.hashToRecord(LockTypeInodeSector, high) == m.hashToRecord(LockTypeInodeSector, low) {
+		high++
+	}
+	if m.hashToRecord(LockTypeInodeSector, low) > m.hashToRecord(LockTypeInodeSector, high) {
+		low, high = high, low
+	}
+	requireAcquired(t, m, LockTypeInodeSector, low, LockModeExclusive)
+	requireAcquired(t, m, LockTypeInodeSector, high, LockModeExclusive)
+	ageSlot(t, m, LockTypeInodeSector, low, pastStale)
+
+	if err := acquireWithin(m, time.Second, LockTypeInodeSector, low, LockModeExclusive); err != nil {
+		t.Fatalf("retaking sector %d while holding sector %d above it: %v", low, high, err)
+	}
+	row, err := m.readRow(m.hashToRecord(LockTypeInodeSector, low))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := decodeSlot(rowSlot(row, m.nodeSlot)); err != nil || s == nil || age(time.Unix(0, s.acquireTime)) > time.Second {
+		t.Errorf("slot after the retake: %+v, %v; want it written again just now", s, err)
+	}
+	release(t, m, LockTypeInodeSector, low)
+	release(t, m, LockTypeInodeSector, high)
+	release(t, m, LockTypeInodeSector, low)
+}
+
 func TestLocksSortedByRecordAreAcquiredTogether(t *testing.T) {
 	const region = layoutRows * RowSize
 	dev, cleanup := createTestDevice(t, region)
