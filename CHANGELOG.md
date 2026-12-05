@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - A heartbeat write that took more than 5 seconds stopped the node, although it landed within the 15 seconds after which a peer may take a node over. A storage path failover of about 8 seconds whose I/O queued stopped a node this way. Such a node now keeps running, and its data writes wait for a heartbeat less than 5 seconds old. A node still stops when its heartbeat writes fail for 5 seconds, as when storage fails I/O instead of queuing it, and when a heartbeat lands more than 15 seconds after the last one.
+- A rename between two directories could stop its node half done with "lock order violation would cause deadlock" when one of its locks had gone 5 seconds without a renewal, as after a slow commit. Replay of the node's journal finished the rename. Taking a lock again that the same operation already holds no longer trips the lock order check.
 
 ## [0.1.0-rc1] - 2026-12-04
 

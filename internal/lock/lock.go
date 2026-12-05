@@ -586,9 +586,11 @@ func (m *Manager) acquire(ctx context.Context, gid uint64, lockType LockType, re
 		m.countAcquire(lockType, func(c *acquireCounts) *atomic.Uint64 { return &c.held })
 		return nil
 	}
-	if err := m.checkLockOrder(key, recordID, gid); err != nil {
-		m.mu.Unlock()
-		return err
+	if !m.holdsKeyLocked(key, mode, gid) {
+		if err := m.checkLockOrder(key, recordID, gid); err != nil {
+			m.mu.Unlock()
+			return err
+		}
 	}
 	// A goroutine holding other locks may hold one a failed node's replay needs.
 	nested := m.goroutineHoldsAnyLocked(gid)
@@ -1137,6 +1139,17 @@ func orderRank(t LockType) int {
 }
 
 // checkLockOrder refuses a lock below one this goroutine holds: a lower type, or a lower record of the same type.
+// holdsKeyLocked reports whether gid already holds key in a mode that covers mode. Taking it again only renews this
+// node's slot of the record and waits for no other node, so the lock order does not apply.
+func (m *Manager) holdsKeyLocked(key lockKey, mode LockMode, gid uint64) bool {
+	held, ok := m.heldLocks[key]
+	if !ok || held.goroutines[gid] == 0 {
+		return false
+	}
+	rec := m.records[held.RecordID]
+	return rec != nil && covers(rec.mode, mode)
+}
+
 func (m *Manager) checkLockOrder(key lockKey, recordID, gid uint64) error {
 	for heldKey, held := range m.heldLocks {
 		if heldKey == key || held.goroutines[gid] == 0 {

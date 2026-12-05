@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/supporttools/GoClusterFS/internal/inode"
+	"github.com/supporttools/GoClusterFS/internal/lock"
 )
 
 func newNode(t *testing.T, m *Manager, mode uint16) *inode.Inode {
@@ -41,11 +43,17 @@ func newFileIn(t *testing.T, m *Manager, parent *inode.Inode, name string) *inod
 // newDirIn makes a directory whose ".." names parent, and names it in parent.
 func newDirIn(t *testing.T, m *Manager, parent *inode.Inode, name string) *inode.Inode {
 	t.Helper()
-	ctx := context.Background()
 	num, err := m.inodeTbl.FindFreeSlot()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newDirAt(t, m, parent, name, num)
+}
+
+// newDirAt is newDirIn at inode num.
+func newDirAt(t *testing.T, m *Manager, parent *inode.Inode, name string, num uint32) *inode.Inode {
+	t.Helper()
+	ctx := context.Background()
 	ino, err := m.inodeTbl.ClaimSlot(ctx, num)
 	if err != nil {
 		t.Fatal(err)
@@ -296,4 +304,49 @@ func TestPointIfOnlyMovesANameThatStillNamesTheExpectedInode(t *testing.T) {
 	if _, err := m.PointIf(ctx, reread(t, m, dirIno), "missing", uint64(b.InodeNum), DT_REG, func(uint64) bool { return true }); !errors.Is(err, ErrNotFound) {
 		t.Errorf("PointIf of a missing name: %v, want ErrNotFound", err)
 	}
+}
+
+// A cross-directory rename that holds both parents' inode table sectors for longer than a lock record's renewal age,
+// here through a slow commit, still writes both parents. Writing the old parent takes its sector lock again while the
+// new parent's higher record is held; a soak node stopped half done when that retake was refused.
+func TestSlowRenameWritesAParentInTheLowerSectorRecord(t *testing.T) {
+	nodes, root := newNodes(t, 1)
+	m := nodes[0]
+	oldNum, newNum := inodesInSectorRecordOrder(t, m)
+	oldDir := newDirAt(t, m, root, "old", oldNum)
+	newDir := newDirAt(t, m, root, "new", newNum)
+	f := newFileIn(t, m, oldDir, "a")
+
+	op := renameOp(t, m, oldDir, "a", newDir, "b")
+	op.Commit = func(*Renamed) error {
+		// Past renewAfter, a third of StaleThreshold.
+		time.Sleep(lock.StaleThreshold/3 + time.Second)
+		return nil
+	}
+	var stuck error
+	op.Stuck = func(err error) { stuck = err }
+	if _, err := m.Rename(context.Background(), op); err != nil || stuck != nil {
+		t.Fatalf("Rename: %v; stuck: %v", err, stuck)
+	}
+	expectName(t, m, oldDir, "a", 0)
+	expectName(t, m, newDir, "b", uint64(f.InodeNum))
+}
+
+// inodesInSectorRecordOrder returns two free inode numbers in different inode table sectors, the first sector's lock
+// record below the second's.
+func inodesInSectorRecordOrder(t *testing.T, m *Manager) (uint32, uint32) {
+	t.Helper()
+	record := func(num uint32) uint64 {
+		return m.lockMgr.Record(lock.LockTypeInodeSector, uint64(num)/inode.InodesPerSector)
+	}
+	for a := uint32(1); a <= 5; a++ {
+		for b := uint32(1); b <= 5; b++ {
+			low, high := a*inode.InodesPerSector+8, b*inode.InodesPerSector+8
+			if record(low) < record(high) {
+				return low, high
+			}
+		}
+	}
+	t.Fatal("no two inode table sectors map to different lock records")
+	return 0, 0
 }
